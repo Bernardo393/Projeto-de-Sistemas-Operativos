@@ -24,8 +24,18 @@ typedef struct {
     PedidoInvestidor pedido;
 } PedidoPendenteBV;
 
+typedef struct {
+    int ativo;
+    int id_pedido;
+    char id_investidor[MAX_NOME];
+    char tipo;
+    char nome_empresa[MAX_NOME];
+    int quantidade;
+} OrdemSubmetidaBV;
+
 static ListaCarteiras lista_carteiras;
 static PedidoPendenteBV pedidos_pendentes_bv[MAX_PEDIDOS_PENDENTES_BV];
+static OrdemSubmetidaBV ordens_submetidas_bv[MAX_PEDIDOS_PENDENTES_BV];
 static pthread_mutex_t mutex_pedidos_bv;
 static int proximo_id_pedido = 1;
 
@@ -107,6 +117,7 @@ static void configurar_sinais(void) {
 static void inicializar_corretora(void) {
     memset(&lista_carteiras, 0, sizeof(lista_carteiras));
     memset(pedidos_pendentes_bv, 0, sizeof(pedidos_pendentes_bv));
+    memset(ordens_submetidas_bv, 0, sizeof(ordens_submetidas_bv));
 
     if (pthread_mutex_init(&lista_carteiras.mutex, NULL) != 0) {
         fprintf(stderr, "Erro ao inicializar o mutex das carteiras.\n");
@@ -163,34 +174,35 @@ static int copiar_carteira(const char *id_investidor, CarteiraInvestidor *destin
     return 0;
 }
 
-static void registar_ordem_pendente_local(
-    const char *id_investidor,
-    const OrdemCV *ordem,
-    const char *log_corretora
+static CarteiraInvestidor *encontrar_carteira_locked(
+    const char *id_investidor
 ) {
-    int limite_atingido = 0;
-    pthread_mutex_lock(&lista_carteiras.mutex);
-
     for (int i = 0; i < lista_carteiras.num_carteiras; i++) {
-        CarteiraInvestidor *carteira = &lista_carteiras.carteiras[i];
-        if (strcmp(carteira->id_investidor, id_investidor) == 0) {
-            if (carteira->num_ordens_pendentes < MAX_HISTORICO) {
-                carteira->ordens_pendentes[carteira->num_ordens_pendentes] = *ordem;
-                carteira->num_ordens_pendentes++;
-            } else {
-                limite_atingido = 1;
-            }
-            break;
+        if (strcmp(
+                lista_carteiras.carteiras[i].id_investidor,
+                id_investidor
+            ) == 0) {
+            return &lista_carteiras.carteiras[i];
         }
     }
+    return NULL;
+}
 
-    pthread_mutex_unlock(&lista_carteiras.mutex);
-    if (limite_atingido) {
-        gravar_log(
-            log_corretora,
-            "Aviso: limite de ordens pendentes atingido para o investidor."
-        );
+static int remover_ordem_submetida_bv_locked(int id_pedido) {
+    for (int i = 0; i < MAX_PEDIDOS_PENDENTES_BV; i++) {
+        if (ordens_submetidas_bv[i].ativo &&
+            ordens_submetidas_bv[i].id_pedido == id_pedido) {
+            memset(&ordens_submetidas_bv[i], 0, sizeof(ordens_submetidas_bv[i]));
+            return 1;
+        }
     }
+    return 0;
+}
+
+static void remover_ordem_submetida_bv(int id_pedido) {
+    pthread_mutex_lock(&lista_carteiras.mutex);
+    remover_ordem_submetida_bv_locked(id_pedido);
+    pthread_mutex_unlock(&lista_carteiras.mutex);
 }
 
 static int criar_fifo_publico_seguro(const char *fifo_publico) {
@@ -291,20 +303,179 @@ static int ligar_bolsa_valores(const char *id_corretora, const char *ip_bv, cons
     return sock;
 }
 
-static void registar_notificacao_bv(
-    const MensagemBolsaValores *mensagem,
+static void aplicar_notificacao_carteira(
+    const NotificacaoOrdemCV *notificacao,
     const char *log_corretora
 ) {
-    char mensagem_log[256];
+    if (notificacao->id_ordem <= 0 ||
+        (notificacao->tipo != 'C' && notificacao->tipo != 'V') ||
+        notificacao->quantidade <= 0) {
+        gravar_log(
+            log_corretora,
+            "Aviso: notificação de transação inválida recebida da BV."
+        );
+        return;
+    }
 
+    int carteira_inexistente = 0;
+    int ativo_inexistente = 0;
+    int ativo_nao_adicionado = 0;
+    int ordem_pendente_inexistente = 0;
+    int historico_invalido = 0;
+    int saldo_resultante = 0;
+
+    pthread_mutex_lock(&lista_carteiras.mutex);
+    CarteiraInvestidor *carteira =
+        encontrar_carteira_locked(notificacao->investidor);
+    if (carteira == NULL) {
+        carteira_inexistente = 1;
+    } else {
+        int indice_acao = -1;
+        for (int i = 0; i < carteira->num_ativos; i++) {
+            if (strcmp(
+                    carteira->acoes[i].nome_empresa,
+                    notificacao->nome_empresa
+                ) == 0) {
+                indice_acao = i;
+                break;
+            }
+        }
+
+        if (notificacao->tipo == 'C') {
+            if (indice_acao >= 0) {
+                long long novo_saldo =
+                    (long long) carteira->acoes[indice_acao].quantidade +
+                    notificacao->quantidade;
+                if (novo_saldo <= INT_MAX) {
+                    carteira->acoes[indice_acao].quantidade = (int) novo_saldo;
+                    saldo_resultante = (int) novo_saldo;
+                } else {
+                    ativo_nao_adicionado = 1;
+                    saldo_resultante = carteira->acoes[indice_acao].quantidade;
+                }
+            } else if (carteira->num_ativos < MAX_EMPRESAS) {
+                DescritorAcaoCarteira *nova_acao =
+                    &carteira->acoes[carteira->num_ativos];
+                memset(nova_acao, 0, sizeof(*nova_acao));
+                copiar_texto(
+                    nova_acao->nome_empresa,
+                    sizeof(nova_acao->nome_empresa),
+                    notificacao->nome_empresa
+                );
+                nova_acao->quantidade = notificacao->quantidade;
+                carteira->num_ativos++;
+                saldo_resultante = nova_acao->quantidade;
+            } else {
+                ativo_nao_adicionado = 1;
+            }
+        } else if (indice_acao >= 0) {
+            carteira->acoes[indice_acao].quantidade -= notificacao->quantidade;
+            if (carteira->acoes[indice_acao].quantidade <= 0) {
+                if (indice_acao + 1 < carteira->num_ativos) {
+                    memmove(
+                        &carteira->acoes[indice_acao],
+                        &carteira->acoes[indice_acao + 1],
+                        (size_t) (carteira->num_ativos - indice_acao - 1) *
+                            sizeof(carteira->acoes[0])
+                    );
+                }
+                carteira->num_ativos--;
+            } else {
+                saldo_resultante = carteira->acoes[indice_acao].quantidade;
+            }
+        } else {
+            ativo_inexistente = 1;
+        }
+
+        int ordem_encontrada = 0;
+        for (int i = 0; i < carteira->num_ordens_pendentes; i++) {
+            OrdemCV *ordem = &carteira->ordens_pendentes[i];
+            if (ordem->id_ordem == notificacao->id_ordem) {
+                ordem_encontrada = 1;
+                ordem->quantidade -= notificacao->quantidade;
+                if (ordem->quantidade <= 0) {
+                    if (i + 1 < carteira->num_ordens_pendentes) {
+                        memmove(
+                            ordem,
+                            ordem + 1,
+                            (size_t) (carteira->num_ordens_pendentes - i - 1) *
+                                sizeof(*ordem)
+                        );
+                    }
+                    carteira->num_ordens_pendentes--;
+                }
+                break;
+            }
+        }
+        if (!ordem_encontrada) {
+            ordem_pendente_inexistente = 1;
+        }
+
+        if (carteira->num_transacoes < MAX_HISTORICO) {
+            carteira->transacoes_realizadas[carteira->num_transacoes] =
+                *notificacao;
+            carteira->num_transacoes++;
+        } else if (carteira->num_transacoes == MAX_HISTORICO) {
+            memmove(
+                &carteira->transacoes_realizadas[0],
+                &carteira->transacoes_realizadas[1],
+                (MAX_HISTORICO - 1) *
+                    sizeof(carteira->transacoes_realizadas[0])
+            );
+            carteira->transacoes_realizadas[MAX_HISTORICO - 1] =
+                *notificacao;
+        } else {
+            historico_invalido = 1;
+        }
+    }
+    pthread_mutex_unlock(&lista_carteiras.mutex);
+
+    if (carteira_inexistente) {
+        gravar_log(
+            log_corretora,
+            "Aviso: notificação recebida para uma carteira inexistente."
+        );
+        return;
+    }
+    if (ativo_inexistente) {
+        gravar_log(
+            log_corretora,
+            "Aviso: venda notificada para um ativo inexistente na carteira."
+        );
+    }
+    if (ativo_nao_adicionado) {
+        gravar_log(
+            log_corretora,
+            "Aviso: não foi possível atualizar o ativo na carteira."
+        );
+    }
+    if (ordem_pendente_inexistente) {
+        gravar_log(
+            log_corretora,
+            "Aviso: notificação sem ordem pendente correspondente na carteira."
+        );
+    }
+    if (historico_invalido) {
+        gravar_log(
+            log_corretora,
+            "Aviso: número de transações da carteira excede o limite."
+        );
+    }
+
+    char mensagem_log[320];
     snprintf(
         mensagem_log,
         sizeof(mensagem_log),
-        "Notificação recebida da BV para '%s': %d ações de '%s' a %.2f.",
-        mensagem->dados.notificacao.investidor,
-        mensagem->dados.notificacao.quantidade,
-        mensagem->dados.notificacao.nome_empresa,
-        mensagem->dados.notificacao.preco_definitivo
+        "Carteira atualizada: investidor=%.*s tipo=%c ordem=#%d empresa=%.*s quantidade=%d preço=%.2f saldo=%d.",
+        MAX_NOME - 1,
+        notificacao->investidor,
+        notificacao->tipo,
+        notificacao->id_ordem,
+        MAX_NOME - 1,
+        notificacao->nome_empresa,
+        notificacao->quantidade,
+        notificacao->preco_definitivo,
+        saldo_resultante
     );
     gravar_log(log_corretora, mensagem_log);
 }
@@ -513,18 +684,6 @@ static void submeter_pedido_bv(
     int socket_bv,
     const char *log_corretora
 ) {
-    if (pedido->tipo == MSG_EMITIR_ORDEM) {
-        CarteiraInvestidor carteira;
-        if (!copiar_carteira(pedido->id_investidor, &carteira)) {
-            responder_erro_investidor(
-                pedido,
-                id_corretora,
-                "Carteira do investidor não encontrada."
-            );
-            return;
-        }
-    }
-
     MensagemBolsaValores pedido_bv;
     memset(&pedido_bv, 0, sizeof(pedido_bv));
     pedido_bv.tipo = pedido->tipo;
@@ -567,7 +726,183 @@ static void submeter_pedido_bv(
     }
     pedido_bv.id_pedido = id_pedido;
 
-    if (!escrever_todos(socket_bv, &pedido_bv, sizeof(pedido_bv))) {
+    char motivo_rejeicao[sizeof(((RespostaCorretora *) 0)->mensagem)] = "";
+    int pedido_rejeitado = 0;
+    if (pedido->tipo == MSG_EMITIR_ORDEM) {
+        if (pedido_guardado.ordem.quantidade <= 0) {
+            snprintf(
+                motivo_rejeicao,
+                sizeof(motivo_rejeicao),
+                "A quantidade da ordem tem de ser superior a zero."
+            );
+            pedido_rejeitado = 1;
+        } else if (pedido_guardado.ordem.tipo != 'C' &&
+                   pedido_guardado.ordem.tipo != 'V') {
+            snprintf(
+                motivo_rejeicao,
+                sizeof(motivo_rejeicao),
+                "Tipo de ordem inválido: use C ou V."
+            );
+            pedido_rejeitado = 1;
+        }
+
+        if (!pedido_rejeitado) {
+            pthread_mutex_lock(&lista_carteiras.mutex);
+
+            CarteiraInvestidor *carteira =
+                encontrar_carteira_locked(pedido_guardado.id_investidor);
+            int indice_livre = -1;
+            int num_ordens_submetidas = 0;
+            long long soma_vendas_pendentes = 0;
+            long long soma_vendas_submetidas = 0;
+            long long acoes_em_carteira = 0;
+
+            for (int i = 0; i < MAX_PEDIDOS_PENDENTES_BV; i++) {
+                OrdemSubmetidaBV *submetida = &ordens_submetidas_bv[i];
+                if (!submetida->ativo) {
+                    if (indice_livre < 0) {
+                        indice_livre = i;
+                    }
+                    continue;
+                }
+                if (strcmp(
+                        submetida->id_investidor,
+                        pedido_guardado.id_investidor
+                    ) == 0) {
+                    num_ordens_submetidas++;
+                    if (submetida->tipo == 'V' &&
+                        strcmp(
+                            submetida->nome_empresa,
+                            pedido_guardado.ordem.nome_empresa
+                        ) == 0) {
+                        soma_vendas_submetidas += submetida->quantidade;
+                    }
+                }
+            }
+
+            if (carteira == NULL) {
+                snprintf(
+                    motivo_rejeicao,
+                    sizeof(motivo_rejeicao),
+                    "Carteira do investidor não encontrada."
+                );
+                pedido_rejeitado = 1;
+            } else if (carteira->num_ordens_pendentes < 0 ||
+                       carteira->num_ordens_pendentes >= MAX_HISTORICO ||
+                       carteira->num_ordens_pendentes +
+                           num_ordens_submetidas >= MAX_HISTORICO) {
+                snprintf(
+                    motivo_rejeicao,
+                    sizeof(motivo_rejeicao),
+                    "Limite de ordens pendentes atingido na carteira."
+                );
+                pedido_rejeitado = 1;
+            } else if (indice_livre < 0) {
+                snprintf(
+                    motivo_rejeicao,
+                    sizeof(motivo_rejeicao),
+                    "Limite de reservas de ordens submetidas à BV atingido."
+                );
+                pedido_rejeitado = 1;
+            } else {
+                if (pedido_guardado.ordem.tipo == 'V') {
+                    for (int i = 0; i < carteira->num_ativos; i++) {
+                        if (strcmp(
+                                carteira->acoes[i].nome_empresa,
+                                pedido_guardado.ordem.nome_empresa
+                            ) == 0) {
+                            acoes_em_carteira =
+                                carteira->acoes[i].quantidade;
+                            break;
+                        }
+                    }
+                    for (int i = 0; i < carteira->num_ordens_pendentes; i++) {
+                        const OrdemCV *pendente =
+                            &carteira->ordens_pendentes[i];
+                        if (pendente->tipo == 'V' &&
+                            strcmp(
+                                pendente->nome_empresa,
+                                pedido_guardado.ordem.nome_empresa
+                            ) == 0) {
+                            soma_vendas_pendentes += pendente->quantidade;
+                        }
+                    }
+
+                    long long saldo_livre = acoes_em_carteira -
+                        soma_vendas_pendentes - soma_vendas_submetidas;
+                    if (saldo_livre < pedido_guardado.ordem.quantidade) {
+                        snprintf(
+                            motivo_rejeicao,
+                            sizeof(motivo_rejeicao),
+                            "Venda rejeitada: quantidade pedida=%d; disponível=%lld ações de %s.",
+                            pedido_guardado.ordem.quantidade,
+                            saldo_livre,
+                            pedido_guardado.ordem.nome_empresa
+                        );
+                        pedido_rejeitado = 1;
+                    }
+                }
+
+                if (!pedido_rejeitado) {
+                    OrdemSubmetidaBV *submetida =
+                        &ordens_submetidas_bv[indice_livre];
+                    memset(submetida, 0, sizeof(*submetida));
+                    submetida->ativo = 1;
+                    submetida->id_pedido = id_pedido;
+                    copiar_texto(
+                        submetida->id_investidor,
+                        sizeof(submetida->id_investidor),
+                        pedido_guardado.id_investidor
+                    );
+                    submetida->tipo = pedido_guardado.ordem.tipo;
+                    copiar_texto(
+                        submetida->nome_empresa,
+                        sizeof(submetida->nome_empresa),
+                        pedido_guardado.ordem.nome_empresa
+                    );
+                    submetida->quantidade = pedido_guardado.ordem.quantidade;
+                }
+            }
+
+            pthread_mutex_unlock(&lista_carteiras.mutex);
+        }
+
+        if (pedido_rejeitado) {
+            PedidoPendenteBV pedido_removido;
+            int pedido_ainda_ativo =
+                retirar_pedido_pendente_bv(id_pedido, &pedido_removido);
+            char mensagem_log[
+                sizeof(motivo_rejeicao) +
+                sizeof(pedido_guardado.id_investidor) + 64
+            ];
+            snprintf(
+                mensagem_log,
+                sizeof(mensagem_log),
+                "Pedido do investidor '%s' rejeitado: %s",
+                pedido_guardado.id_investidor,
+                motivo_rejeicao
+            );
+            gravar_log(log_corretora, mensagem_log);
+            if (pedido_ainda_ativo) {
+                responder_erro_investidor(
+                    &pedido_removido.pedido,
+                    id_corretora,
+                    motivo_rejeicao
+                );
+            }
+            return;
+        }
+    }
+
+    int pedido_enviado = 0;
+    if (atomic_load(&bv_ativa)) {
+        pedido_enviado =
+            escrever_todos(socket_bv, &pedido_bv, sizeof(pedido_bv));
+    }
+    if (!pedido_enviado) {
+        if (pedido->tipo == MSG_EMITIR_ORDEM) {
+            remover_ordem_submetida_bv(id_pedido);
+        }
         PedidoPendenteBV pedido_removido;
         int pedido_ainda_ativo =
             retirar_pedido_pendente_bv(id_pedido, &pedido_removido);
@@ -578,7 +913,7 @@ static void submeter_pedido_bv(
         );
         if (pedido_ainda_ativo) {
             responder_erro_investidor(
-                pedido,
+                &pedido_removido.pedido,
                 id_corretora,
                 "Ligação à Bolsa de Valores perdida."
             );
@@ -615,6 +950,10 @@ static void responder_pedido_bv(
         sizeof(resposta.mensagem),
         mensagem->mensagem
     );
+    int id_ordem_invalido = 0;
+    int carteira_ordem_inexistente = 0;
+    int limite_ordens_local = 0;
+    int reserva_submetida_inexistente = 0;
 
     if (pedido_pendente_bv.pedido.tipo == MSG_LISTAR_COTACOES &&
         mensagem->tipo == MSG_RESPOSTA_OK) {
@@ -638,9 +977,35 @@ static void responder_pedido_bv(
                 (size_t) mensagem->num_elementos * sizeof(Empresa)
             );
         }
-    } else if (pedido_pendente_bv.pedido.tipo == MSG_EMITIR_ORDEM &&
-               mensagem->tipo == MSG_RESPOSTA_OK) {
-        if (mensagem->dados.ordem.id_ordem <= 0) {
+    } else if (pedido_pendente_bv.pedido.tipo == MSG_EMITIR_ORDEM) {
+        id_ordem_invalido =
+            mensagem->tipo == MSG_RESPOSTA_OK &&
+            mensagem->dados.ordem.id_ordem <= 0;
+
+        pthread_mutex_lock(&lista_carteiras.mutex);
+        if (!remover_ordem_submetida_bv_locked(mensagem->id_pedido)) {
+            reserva_submetida_inexistente = 1;
+        }
+
+        if (mensagem->tipo == MSG_RESPOSTA_OK && !id_ordem_invalido) {
+            CarteiraInvestidor *carteira = encontrar_carteira_locked(
+                pedido_pendente_bv.pedido.id_investidor
+            );
+            if (carteira == NULL) {
+                carteira_ordem_inexistente = 1;
+            } else if (carteira->num_ordens_pendentes < MAX_HISTORICO) {
+                pedido_pendente_bv.pedido.ordem.id_ordem =
+                    mensagem->dados.ordem.id_ordem;
+                carteira->ordens_pendentes[carteira->num_ordens_pendentes] =
+                    pedido_pendente_bv.pedido.ordem;
+                carteira->num_ordens_pendentes++;
+            } else {
+                limite_ordens_local = 1;
+            }
+        }
+        pthread_mutex_unlock(&lista_carteiras.mutex);
+
+        if (id_ordem_invalido) {
             resposta.tipo = MSG_RESPOSTA_ERRO;
             copiar_texto(
                 resposta.mensagem,
@@ -651,13 +1016,21 @@ static void responder_pedido_bv(
                 log_corretora,
                 "Erro: resposta da BV contém um identificador de ordem inválido."
             );
-        } else {
-            pedido_pendente_bv.pedido.ordem.id_ordem =
-                mensagem->dados.ordem.id_ordem;
-            registar_ordem_pendente_local(
-                pedido_pendente_bv.pedido.id_investidor,
-                &pedido_pendente_bv.pedido.ordem,
-                log_corretora
+        } else if (carteira_ordem_inexistente || limite_ordens_local) {
+            resposta.tipo = MSG_RESPOSTA_ERRO;
+            copiar_texto(
+                resposta.mensagem,
+                sizeof(resposta.mensagem),
+                carteira_ordem_inexistente
+                    ? "Carteira do investidor não encontrada ao confirmar ordem."
+                    : "Limite de ordens pendentes atingido ao confirmar ordem."
+            );
+            gravar_log(log_corretora, resposta.mensagem);
+        }
+        if (reserva_submetida_inexistente) {
+            gravar_log(
+                log_corretora,
+                "Aviso: resposta da BV sem reserva de ordem submetida correspondente."
             );
         }
     }
@@ -675,7 +1048,7 @@ static void responder_pedidos_bv_perdidos(
     const char *id_corretora,
     const char *log_corretora
 ) {
-    PedidoInvestidor pedidos[MAX_PEDIDOS_PENDENTES_BV];
+    PedidoPendenteBV pedidos[MAX_PEDIDOS_PENDENTES_BV];
     int num_pedidos = 0;
 
     pthread_mutex_lock(&mutex_pedidos_bv);
@@ -686,7 +1059,7 @@ static void responder_pedidos_bv_perdidos(
     }
     for (int i = 0; i < MAX_PEDIDOS_PENDENTES_BV; i++) {
         if (pedidos_pendentes_bv[i].ativo) {
-            pedidos[num_pedidos++] = pedidos_pendentes_bv[i].pedido;
+            pedidos[num_pedidos++] = pedidos_pendentes_bv[i];
             memset(
                 &pedidos_pendentes_bv[i],
                 0,
@@ -709,8 +1082,11 @@ static void responder_pedidos_bv_perdidos(
         mensagem_erro = "Ligação à Bolsa de Valores perdida.";
     }
     for (int i = 0; i < num_pedidos; i++) {
+        if (pedidos[i].pedido.tipo == MSG_EMITIR_ORDEM) {
+            remover_ordem_submetida_bv(pedidos[i].id_pedido);
+        }
         responder_erro_investidor(
-            &pedidos[i],
+            &pedidos[i].pedido,
             id_corretora,
             mensagem_erro
         );
@@ -734,7 +1110,10 @@ static void *receber_mensagens_bv(void *argumento) {
     )) {
         if (mensagem.tipo == MSG_NOTIFICACAO_TRANSACAO) {
             terminar_strings_mensagem(&mensagem, MSG_INVALIDA);
-            registar_notificacao_bv(&mensagem, argumentos->log_corretora);
+            aplicar_notificacao_carteira(
+                &mensagem.dados.notificacao,
+                argumentos->log_corretora
+            );
         } else if (mensagem.tipo == MSG_RESPOSTA_OK ||
                    mensagem.tipo == MSG_RESPOSTA_ERRO) {
             responder_pedido_bv(

@@ -432,8 +432,9 @@ static void mostrar_ordens_e_transacoes(const RespostaCorretora *resposta) {
         for (int i = 0; i < carteira->num_ordens_pendentes; i++) {
             const OrdemCV *ord = &carteira->ordens_pendentes[i];
             printf(
-                "[%s] Empresa: %-15s | Qtd: %-6d | Preço pretendido: %.2f\n",
+                "[%-6s] Ordem: #%d | Empresa: %-15s | Qtd: %-6d | Preço pretendido: %.2f\n",
                 (ord->tipo == 'C') ? "COMPRA" : "VENDA ",
+                ord->id_ordem,
                 ord->nome_empresa,
                 ord->quantidade,
                 ord->preco
@@ -448,10 +449,11 @@ static void mostrar_ordens_e_transacoes(const RespostaCorretora *resposta) {
         for (int i = 0; i < carteira->num_transacoes; i++) {
             const NotificacaoOrdemCV *tr = &carteira->transacoes_realizadas[i];
             const char *tipo = tr->tipo == 'C' ? "COMPRA" :
-                               tr->tipo == 'V' ? "VENDA" : "DESCONHECIDO";
+                               tr->tipo == 'V' ? "VENDA " : "DESCONHECIDO";
             printf(
-                "[%s] Empresa: %-15s | Qtd: %-6d | Preço definitivo: %.2f\n",
+                "[%-6s] Ordem: #%d | Empresa: %-15s | Qtd: %-6d | Preço definitivo: %.2f\n",
                 tipo,
+                tr->id_ordem,
                 tr->nome_empresa,
                 tr->quantidade,
                 tr->preco_definitivo
