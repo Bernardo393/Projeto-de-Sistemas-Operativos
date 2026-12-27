@@ -1,6 +1,7 @@
 CC = gcc
-CFLAGS = -Wall -Wextra -g -pthread
+CFLAGS = -Wall -Wextra -pthread -g
 LDLIBS = -pthread -lm
+SANITIZER_BASE_CFLAGS = -Wall -Wextra -pthread -g -O1 -fno-omit-frame-pointer
 
 
 # Nomes dos executáveis finais
@@ -10,7 +11,7 @@ TARGET_INVESTIDOR = investidor
 
 OBJ_COMUNICACAO = comunicacao.o
 
-.PHONY: all clean
+.PHONY: all clean clean-logs tsan asan
 
 all: $(TARGET_SERVIDOR) $(TARGET_CORRETORA) $(TARGET_INVESTIDOR)
 
@@ -31,5 +32,15 @@ $(TARGET_INVESTIDOR): investidor.o $(OBJ_COMUNICACAO)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 clean:
-	rm -f *.o $(TARGET_SERVIDOR) $(TARGET_CORRETORA) $(TARGET_INVESTIDOR) \
-		eventos_*.txt *.tmp /tmp/fifo_corretora_* /tmp/fifo_investidor_*
+	rm -f *.o $(TARGET_SERVIDOR) $(TARGET_CORRETORA) $(TARGET_INVESTIDOR)
+
+clean-logs:
+	rm -f eventos_*.txt
+
+tsan:
+	$(MAKE) clean
+	$(MAKE) CFLAGS="$(SANITIZER_BASE_CFLAGS) -fsanitize=thread" all
+
+asan:
+	$(MAKE) clean
+	$(MAKE) CFLAGS="$(SANITIZER_BASE_CFLAGS) -fsanitize=address,undefined" all

@@ -7,7 +7,7 @@
 #include <pthread.h>
 #include <limits.h>
 // Limites do sistema
-#define MAX_EMPRESAS 50
+#define MAX_EMPRESAS 256
 #define MAX_CORRETORAS 5
 #define MAX_INVESTIDORES 20
 #define MAX_NOME 30
