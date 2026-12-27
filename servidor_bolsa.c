@@ -8,6 +8,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <stdatomic.h>
+#include <stdint.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -22,6 +23,87 @@ _Static_assert(ATOMIC_INT_LOCK_FREE == 2, "em_execucao tem de usar atomics lock-
 static _Atomic sig_atomic_t em_execucao = 1;
 static int socket_servidor = -1;
 static int proximo_id_ordem = 1;
+
+static void libertar_ordens_dinamicas(void) {
+    for (int i = 0; i < MAX_EMPRESAS; i++) {
+        free(ordens_empresa[i].compras);
+        free(ordens_empresa[i].vendas);
+        ordens_empresa[i].compras = NULL;
+        ordens_empresa[i].vendas = NULL;
+        ordens_empresa[i].num_compras = 0;
+        ordens_empresa[i].num_vendas = 0;
+        ordens_empresa[i].cap_compras = 0;
+        ordens_empresa[i].cap_vendas = 0;
+    }
+}
+
+static int inserir_ordem_ordenada(int indice_empresa, const OrdemCV *ordem) {
+    if (indice_empresa < 0 || indice_empresa >= MAX_EMPRESAS ||
+        ordem == NULL || (ordem->tipo != 'C' && ordem->tipo != 'V')) {
+        return 0;
+    }
+
+    OrdensNaoResolvidasEmpresa *livro = &ordens_empresa[indice_empresa];
+    OrdemCV **ordens;
+    int *quantidade;
+    int *capacidade;
+    int posicao = 0;
+
+    if (ordem->tipo == 'C') {
+        ordens = &livro->compras;
+        quantidade = &livro->num_compras;
+        capacidade = &livro->cap_compras;
+        while (posicao < *quantidade &&
+               (*ordens)[posicao].preco >= ordem->preco) {
+            posicao++;
+        }
+    } else {
+        ordens = &livro->vendas;
+        quantidade = &livro->num_vendas;
+        capacidade = &livro->cap_vendas;
+        while (posicao < *quantidade &&
+               (*ordens)[posicao].preco <= ordem->preco) {
+            posicao++;
+        }
+    }
+
+    if (*quantidade == *capacidade) {
+        if (*capacidade > INT_MAX / 2) {
+            return 0;
+        }
+        int nova_capacidade = *capacidade == 0 ? 8 : *capacidade * 2;
+        if ((size_t) nova_capacidade > SIZE_MAX / sizeof(**ordens)) {
+            return 0;
+        }
+
+        OrdemCV *novas_ordens = realloc(
+            *ordens,
+            (size_t) nova_capacidade * sizeof(**ordens)
+        );
+        if (novas_ordens == NULL) {
+            return 0;
+        }
+        *ordens = novas_ordens;
+        *capacidade = nova_capacidade;
+    }
+
+    memmove(
+        *ordens + posicao + 1,
+        *ordens + posicao,
+        (size_t) (*quantidade - posicao) * sizeof(**ordens)
+    );
+    (*ordens)[posicao] = *ordem;
+    (*quantidade)++;
+    return 1;
+}
+
+static void destruir_sincronizacao_servidor(void) {
+    pthread_cond_destroy(&buffer_ordens.cond_nao_cheio);
+    pthread_cond_destroy(&buffer_ordens.cond_nao_vazio);
+    pthread_mutex_destroy(&buffer_ordens.mutex);
+    pthread_mutex_destroy(&mutex_corretoras);
+    pthread_rwlock_destroy(&mercado.lock);
+}
 
 static void terminar_strings_mensagem(MensagemBolsaValores *mensagem) {
     mensagem->id_corretora[MAX_NOME - 1] = '\0';
@@ -82,10 +164,25 @@ static int inicializar_estado(
         corretoras[i].fd_pipe[1] = -1;
     }
 
-    if (pthread_rwlock_init(&mercado.lock, NULL) != 0 ||
-        pthread_mutex_init(&buffer_ordens.mutex, NULL) != 0 ||
-        pthread_cond_init(&buffer_ordens.cond_nao_cheio, NULL) != 0 ||
-        pthread_cond_init(&buffer_ordens.cond_nao_vazio, NULL) != 0) {
+    if (pthread_rwlock_init(&mercado.lock, NULL) != 0) {
+        gravar_log(log_servidor, "Erro crítico: falha ao inicializar estruturas de sincronização.");
+        return 0;
+    }
+    if (pthread_mutex_init(&buffer_ordens.mutex, NULL) != 0) {
+        pthread_rwlock_destroy(&mercado.lock);
+        gravar_log(log_servidor, "Erro crítico: falha ao inicializar estruturas de sincronização.");
+        return 0;
+    }
+    if (pthread_cond_init(&buffer_ordens.cond_nao_cheio, NULL) != 0) {
+        pthread_mutex_destroy(&buffer_ordens.mutex);
+        pthread_rwlock_destroy(&mercado.lock);
+        gravar_log(log_servidor, "Erro crítico: falha ao inicializar estruturas de sincronização.");
+        return 0;
+    }
+    if (pthread_cond_init(&buffer_ordens.cond_nao_vazio, NULL) != 0) {
+        pthread_cond_destroy(&buffer_ordens.cond_nao_cheio);
+        pthread_mutex_destroy(&buffer_ordens.mutex);
+        pthread_rwlock_destroy(&mercado.lock);
         gravar_log(log_servidor, "Erro crítico: falha ao inicializar estruturas de sincronização.");
         return 0;
     }
@@ -96,6 +193,7 @@ static int inicializar_estado(
             &mercado.num_empresas,
             log_servidor
         )) {
+        destruir_sincronizacao_servidor();
         return 0;
     }
 
@@ -105,6 +203,40 @@ static int inicializar_estado(
             sizeof(ordens_empresa[i].nome_empresa),
             mercado.empresas[i].nome
         );
+
+        if (mercado.empresas[i].acoes_disponiveis > 0) {
+            OrdemCV oferta_inicial;
+            memset(&oferta_inicial, 0, sizeof(oferta_inicial));
+            oferta_inicial.tipo = 'V';
+            oferta_inicial.id_ordem = 0;
+            copiar_texto(
+                oferta_inicial.corretora,
+                sizeof(oferta_inicial.corretora),
+                "BV"
+            );
+            copiar_texto(
+                oferta_inicial.investidor,
+                sizeof(oferta_inicial.investidor),
+                "BV"
+            );
+            copiar_texto(
+                oferta_inicial.nome_empresa,
+                sizeof(oferta_inicial.nome_empresa),
+                mercado.empresas[i].nome
+            );
+            oferta_inicial.quantidade = mercado.empresas[i].acoes_disponiveis;
+            oferta_inicial.preco = mercado.empresas[i].valor_nominal;
+
+            if (!inserir_ordem_ordenada(i, &oferta_inicial)) {
+                gravar_log(
+                    log_servidor,
+                    "Erro: falha ao alocar a oferta inicial do mercado primário."
+                );
+                libertar_ordens_dinamicas();
+                destruir_sincronizacao_servidor();
+                return 0;
+            }
+        }
     }
 
     return 1;
@@ -297,7 +429,7 @@ static int sinalizar_corretora_locked(DescritorCorretora *corretora) {
     return 0;
 }
 
-void enfileirar_notificacao_corretora(
+static void enfileirar_notificacao_corretora(
     const char *id_corretora,
     const NotificacaoOrdemCV *notif
 ) {
@@ -414,51 +546,305 @@ static int inserir_ordem_buffer(
     return 1;
 }
 
-static void guardar_ordem_pendente(const OrdemCV *ordem) {
-    pthread_rwlock_rdlock(&mercado.lock);
-    int indice = encontrar_empresa(ordem->nome_empresa);
-    pthread_rwlock_unlock(&mercado.lock);
+static int inserir_cancelamento_corretora_buffer(const char *id_corretora) {
+    OrdemCV cancelamento;
+    memset(&cancelamento, 0, sizeof(cancelamento));
+    cancelamento.tipo = 'X';
+    copiar_texto(
+        cancelamento.corretora,
+        sizeof(cancelamento.corretora),
+        id_corretora
+    );
 
-    if (indice < 0) {
+    pthread_mutex_lock(&buffer_ordens.mutex);
+    while (buffer_ordens.count == MAX_ORDENS_BUFFER &&
+           atomic_load(&em_execucao)) {
+        pthread_cond_wait(&buffer_ordens.cond_nao_cheio, &buffer_ordens.mutex);
+    }
+
+    if (!atomic_load(&em_execucao)) {
+        pthread_mutex_unlock(&buffer_ordens.mutex);
+        return 0;
+    }
+
+    buffer_ordens.buffer[buffer_ordens.in] = cancelamento;
+    buffer_ordens.in = (buffer_ordens.in + 1) % MAX_ORDENS_BUFFER;
+    buffer_ordens.count++;
+    pthread_cond_signal(&buffer_ordens.cond_nao_vazio);
+    pthread_mutex_unlock(&buffer_ordens.mutex);
+    return 1;
+}
+
+static void remover_topo_ordens(OrdemCV ordens[], int *quantidade) {
+    if (*quantidade > 1) {
+        memmove(
+            ordens,
+            ordens + 1,
+            (size_t) (*quantidade - 1) * sizeof(*ordens)
+        );
+    }
+    (*quantidade)--;
+}
+
+static void cancelar_ordens_corretora(const char *id_corretora) {
+    int canceladas = 0;
+
+    for (int i = 0; i < mercado.num_empresas; i++) {
+        OrdensNaoResolvidasEmpresa *livro = &ordens_empresa[i];
+        OrdemCV *listas[] = {livro->compras, livro->vendas};
+        int *quantidades[] = {&livro->num_compras, &livro->num_vendas};
+
+        for (int lista = 0; lista < 2; lista++) {
+            int posicao = 0;
+            while (posicao < *quantidades[lista]) {
+                OrdemCV *ordem = &listas[lista][posicao];
+                if (ordem->id_ordem != 0 &&
+                    strcmp(ordem->corretora, id_corretora) == 0) {
+                    if (posicao + 1 < *quantidades[lista]) {
+                        memmove(
+                            ordem,
+                            ordem + 1,
+                            (size_t) (*quantidades[lista] - posicao - 1) *
+                                sizeof(*ordem)
+                        );
+                    }
+                    (*quantidades[lista])--;
+                    canceladas++;
+                } else {
+                    posicao++;
+                }
+            }
+        }
+    }
+
+    char mensagem_log[192];
+    snprintf(
+        mensagem_log,
+        sizeof(mensagem_log),
+        "Cancelamento por desconexão: %d ordens órfãs removidas da corretora '%.*s'.",
+        canceladas,
+        MAX_NOME - 1,
+        id_corretora
+    );
+    gravar_log("eventos_servidor.txt", mensagem_log);
+}
+
+static void processar_ordem_matching(const OrdemCV *ordem_recebida) {
+    if (ordem_recebida->tipo == 'X') {
+        cancelar_ordens_corretora(ordem_recebida->corretora);
         return;
     }
 
-    OrdensNaoResolvidasEmpresa *pendentes = &ordens_empresa[indice];
-    OrdemCV *destino;
-    int *quantidade;
+    pthread_rwlock_rdlock(&mercado.lock);
+    int indice = encontrar_empresa(ordem_recebida->nome_empresa);
+    pthread_rwlock_unlock(&mercado.lock);
 
-    if (ordem->tipo == 'C') {
-        destino = pendentes->compras;
-        quantidade = &pendentes->num_compras;
-    } else {
-        destino = pendentes->vendas;
-        quantidade = &pendentes->num_vendas;
-    }
-
-    if (*quantidade < MAX_ORDENS_NR) {
-        destino[*quantidade] = *ordem;
-        (*quantidade)++;
-    } else {
+    if (indice < 0) {
         gravar_log(
             "eventos_servidor.txt",
-            "Aviso: limite de ordens pendentes atingido para uma empresa."
+            "Erro: ordem recebida pelo matching refere uma empresa inexistente."
         );
+        return;
     }
 
+    if (ordem_recebida->tipo != 'C' && ordem_recebida->tipo != 'V') {
+        gravar_log(
+            "eventos_servidor.txt",
+            "Erro: tipo de ordem desconhecido recebido pelo matching."
+        );
+        return;
+    }
+
+    OrdensNaoResolvidasEmpresa *livro = &ordens_empresa[indice];
+    OrdemCV ordem = *ordem_recebida;
+
+    while (ordem.quantidade > 0) {
+        OrdemCV *compra;
+        OrdemCV *venda;
+        if (ordem.tipo == 'C') {
+            if (livro->num_vendas == 0 ||
+                ordem.preco < livro->vendas[0].preco) {
+                break;
+            }
+            compra = &ordem;
+            venda = &livro->vendas[0];
+        } else {
+            if (livro->num_compras == 0 ||
+                livro->compras[0].preco < ordem.preco) {
+                break;
+            }
+            compra = &livro->compras[0];
+            venda = &ordem;
+        }
+
+        OrdemCV compra_negociada = *compra;
+        OrdemCV venda_negociada = *venda;
+        int qtd_negociada = compra->quantidade < venda->quantidade
+            ? compra->quantidade
+            : venda->quantidade;
+        float preco_definitivo = (float) (
+            ((double) compra->preco + (double) venda->preco) / 2.0
+        );
+
+        compra->quantidade -= qtd_negociada;
+        venda->quantidade -= qtd_negociada;
+
+        if (ordem.tipo == 'C' && livro->vendas[0].quantidade == 0) {
+            remover_topo_ordens(livro->vendas, &livro->num_vendas);
+        } else if (ordem.tipo == 'V' && livro->compras[0].quantidade == 0) {
+            remover_topo_ordens(livro->compras, &livro->num_compras);
+        }
+
+        float nova_cotacao;
+        int acoes_restantes = -1;
+        pthread_rwlock_wrlock(&mercado.lock);
+        mercado.empresas[indice].ultima_cotacao = preco_definitivo;
+        if (venda_negociada.id_ordem == 0) {
+            mercado.empresas[indice].acoes_disponiveis -= qtd_negociada;
+            acoes_restantes = mercado.empresas[indice].acoes_disponiveis;
+        }
+        nova_cotacao = mercado.empresas[indice].ultima_cotacao;
+        pthread_rwlock_unlock(&mercado.lock);
+
+        NotificacaoOrdemCV notificacao_compra;
+        memset(&notificacao_compra, 0, sizeof(notificacao_compra));
+        notificacao_compra.id_ordem = compra_negociada.id_ordem;
+        notificacao_compra.tipo = 'C';
+        copiar_texto(
+            notificacao_compra.corretora,
+            sizeof(notificacao_compra.corretora),
+            compra_negociada.corretora
+        );
+        copiar_texto(
+            notificacao_compra.investidor,
+            sizeof(notificacao_compra.investidor),
+            compra_negociada.investidor
+        );
+        copiar_texto(
+            notificacao_compra.nome_empresa,
+            sizeof(notificacao_compra.nome_empresa),
+            compra_negociada.nome_empresa
+        );
+        notificacao_compra.quantidade = qtd_negociada;
+        notificacao_compra.preco_definitivo = preco_definitivo;
+        enfileirar_notificacao_corretora(
+            compra_negociada.corretora,
+            &notificacao_compra
+        );
+
+        if (venda_negociada.id_ordem != 0) {
+            NotificacaoOrdemCV notificacao_venda;
+            memset(&notificacao_venda, 0, sizeof(notificacao_venda));
+            notificacao_venda.id_ordem = venda_negociada.id_ordem;
+            notificacao_venda.tipo = 'V';
+            copiar_texto(
+                notificacao_venda.corretora,
+                sizeof(notificacao_venda.corretora),
+                venda_negociada.corretora
+            );
+            copiar_texto(
+                notificacao_venda.investidor,
+                sizeof(notificacao_venda.investidor),
+                venda_negociada.investidor
+            );
+            copiar_texto(
+                notificacao_venda.nome_empresa,
+                sizeof(notificacao_venda.nome_empresa),
+                venda_negociada.nome_empresa
+            );
+            notificacao_venda.quantidade = qtd_negociada;
+            notificacao_venda.preco_definitivo = preco_definitivo;
+            enfileirar_notificacao_corretora(
+                venda_negociada.corretora,
+                &notificacao_venda
+            );
+        }
+
+        char comprador[2 * MAX_NOME + 24];
+        char vendedor[2 * MAX_NOME + 24];
+        snprintf(
+            comprador,
+            sizeof(comprador),
+            "%.*s/%.*s#%d",
+            MAX_NOME - 1,
+            compra_negociada.corretora,
+            MAX_NOME - 1,
+            compra_negociada.investidor,
+            compra_negociada.id_ordem
+        );
+        if (venda_negociada.id_ordem == 0) {
+            copiar_texto(vendedor, sizeof(vendedor), "BV");
+        } else {
+            snprintf(
+                vendedor,
+                sizeof(vendedor),
+                "%.*s/%.*s#%d",
+                MAX_NOME - 1,
+                venda_negociada.corretora,
+                MAX_NOME - 1,
+                venda_negociada.investidor,
+                venda_negociada.id_ordem
+            );
+        }
+
+        char mensagem_log[384];
+        if (venda_negociada.id_ordem == 0) {
+            snprintf(
+                mensagem_log,
+                sizeof(mensagem_log),
+                "Negócio: empresa=%s quantidade=%d preço=%.2f comprador=%s vendedor=BV nova_cotação=%.2f acoes_disponiveis=%d.",
+                livro->nome_empresa,
+                qtd_negociada,
+                preco_definitivo,
+                comprador,
+                nova_cotacao,
+                acoes_restantes
+            );
+        } else {
+            snprintf(
+                mensagem_log,
+                sizeof(mensagem_log),
+                "Negócio: empresa=%s quantidade=%d preço=%.2f comprador=%s vendedor=%s nova_cotação=%.2f.",
+                livro->nome_empresa,
+                qtd_negociada,
+                preco_definitivo,
+                comprador,
+                vendedor,
+                nova_cotacao
+            );
+        }
+        gravar_log("eventos_servidor.txt", mensagem_log);
+    }
+
+    if (ordem.quantidade > 0 &&
+        !inserir_ordem_ordenada(indice, &ordem)) {
+        char mensagem_log[192];
+        snprintf(
+            mensagem_log,
+            sizeof(mensagem_log),
+            "Erro: falha ao alocar espaço para a ordem #%d da corretora '%.*s'.",
+            ordem.id_ordem,
+            MAX_NOME - 1,
+            ordem.corretora
+        );
+        gravar_log("eventos_servidor.txt", mensagem_log);
+    }
 }
 
 static void *tarefa_ordens_pendentes(void *argumento) {
     (void) argumento;
 
-    while (atomic_load(&em_execucao)) {
+    for (;;) {
         OrdemCV ordem;
 
         pthread_mutex_lock(&buffer_ordens.mutex);
-        while (buffer_ordens.count == 0 && atomic_load(&em_execucao)) {
+        while (buffer_ordens.count == 0 &&
+               !buffer_ordens.produtores_terminados) {
             pthread_cond_wait(&buffer_ordens.cond_nao_vazio, &buffer_ordens.mutex);
         }
 
-        if (!atomic_load(&em_execucao)) {
+        if (buffer_ordens.count == 0 &&
+            buffer_ordens.produtores_terminados) {
             pthread_mutex_unlock(&buffer_ordens.mutex);
             break;
         }
@@ -469,7 +855,7 @@ static void *tarefa_ordens_pendentes(void *argumento) {
         pthread_cond_signal(&buffer_ordens.cond_nao_cheio);
         pthread_mutex_unlock(&buffer_ordens.mutex);
 
-        guardar_ordem_pendente(&ordem);
+        processar_ordem_matching(&ordem);
     }
 
     return NULL;
@@ -727,6 +1113,15 @@ static void *atender_corretora(void *argumento) {
         }
     }
 
+    if (atomic_load(&em_execucao) &&
+        !inserir_cancelamento_corretora_buffer(id_corretora) &&
+        atomic_load(&em_execucao)) {
+        gravar_log(
+            "eventos_servidor.txt",
+            "Erro: não foi possível enfileirar o cancelamento da corretora."
+        );
+    }
+
     libertar_corretora(corretora);
 
     char mensagem_log[160];
@@ -857,16 +1252,29 @@ static void encerrar_corretoras(void) {
 
     for (int i = 0; i < MAX_CORRETORAS; i++) {
         if (corretoras[i].ativa) {
-            shutdown(corretoras[i].fd_socket, SHUT_RDWR);
+            if (corretoras[i].fd_socket >= 0) {
+                shutdown(corretoras[i].fd_socket, SHUT_RDWR);
+            }
+            sinalizar_corretora_locked(&corretoras[i]);
         }
     }
 
     pthread_mutex_unlock(&mutex_corretoras);
 
     for (int i = 0; i < MAX_CORRETORAS; i++) {
+        pthread_t thread;
+        int precisa_join = 0;
+
+        pthread_mutex_lock(&mutex_corretoras);
         if (corretoras[i].thread_criada) {
-            pthread_join(corretoras[i].thread, NULL);
+            thread = corretoras[i].thread;
             corretoras[i].thread_criada = 0;
+            precisa_join = 1;
+        }
+        pthread_mutex_unlock(&mutex_corretoras);
+
+        if (precisa_join) {
+            pthread_join(thread, NULL);
         }
     }
 }
@@ -896,6 +1304,8 @@ int main(int argc, char *argv[]) {
     socket_servidor = criar_socket_servidor();
     if (socket_servidor < 0) {
         gravar_log(log_servidor, "Erro crítico: não foi possível criar o socket da Bolsa.");
+        libertar_ordens_dinamicas();
+        destruir_sincronizacao_servidor();
         return EXIT_FAILURE;
     }
 
@@ -903,6 +1313,8 @@ int main(int argc, char *argv[]) {
         fprintf(stderr, "Erro: não foi possível criar a tarefa de ordens.\n");
         gravar_log(log_servidor, "Erro crítico: não foi possível criar a tarefa de ordens.");
         close(socket_servidor);
+        libertar_ordens_dinamicas();
+        destruir_sincronizacao_servidor();
         return EXIT_FAILURE;
     }
 
@@ -993,16 +1405,22 @@ int main(int argc, char *argv[]) {
     }
 
     atomic_store(&em_execucao, 0);
+    if (socket_servidor >= 0) {
+        close(socket_servidor);
+        socket_servidor = -1;
+    }
+
     pthread_mutex_lock(&buffer_ordens.mutex);
-    pthread_cond_broadcast(&buffer_ordens.cond_nao_vazio);
     pthread_cond_broadcast(&buffer_ordens.cond_nao_cheio);
     pthread_mutex_unlock(&buffer_ordens.mutex);
 
-    if (socket_servidor >= 0) {
-        close(socket_servidor);
-    }
-
     encerrar_corretoras();
+
+    pthread_mutex_lock(&buffer_ordens.mutex);
+    buffer_ordens.produtores_terminados = 1;
+    pthread_cond_broadcast(&buffer_ordens.cond_nao_vazio);
+    pthread_mutex_unlock(&buffer_ordens.mutex);
+
     pthread_join(thread_ordens, NULL);
 
     if (!guardar_empresas(
@@ -1014,11 +1432,8 @@ int main(int argc, char *argv[]) {
         fprintf(stderr, "Aviso: não foi possível guardar o estado do mercado.\n");
     }
 
-    pthread_cond_destroy(&buffer_ordens.cond_nao_cheio);
-    pthread_cond_destroy(&buffer_ordens.cond_nao_vazio);
-    pthread_mutex_destroy(&buffer_ordens.mutex);
-    pthread_mutex_destroy(&mutex_corretoras);
-    pthread_rwlock_destroy(&mercado.lock);
+    libertar_ordens_dinamicas();
+    destruir_sincronizacao_servidor();
 
     gravar_log(log_servidor, "=== ENCERRAMENTO DO SERVIDOR ===");
     return EXIT_SUCCESS;

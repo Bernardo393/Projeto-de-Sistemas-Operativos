@@ -14,7 +14,6 @@
 
 // Limites relacionados com ordens e historico
 #define MAX_ORDENS_BUFFER 20    // Número máximo de ordens que podem estar no buffer
-#define MAX_ORDENS_NR 50        // Máximo de ordens não resolvidas por empresa
 #define MAX_HISTORICO 30        // Registo histórico de ordens/transaçoes 
 #define MAX_NOTIFICACOES_CORRETORA 128
 
@@ -81,16 +80,19 @@ typedef struct {
     pthread_mutex_t mutex;              // Mutex para proteger o acesso ao buffer
     pthread_cond_t cond_nao_cheio;      // Condição para produtores (corretoras), bloqueia quando o buffer está cheio (count == MAX_ORDENS_BUFFER)
     pthread_cond_t cond_nao_vazio;      // Condição para consumidores (bolsa de valores), bloqueia quando o buffer está vazio (count == 0)
+    int produtores_terminados;           // Protegido por mutex; permite drenar antes de terminar
 } BufferOrdensPendentes;
 
 typedef struct {
     char nome_empresa[MAX_NOME];
 
-    OrdemCV compras[MAX_ORDENS_NR];
+    OrdemCV *compras;
     int num_compras;
+    int cap_compras;
     
-    OrdemCV vendas[MAX_ORDENS_NR];
+    OrdemCV *vendas;
     int num_vendas;
+    int cap_vendas;
 } OrdensNaoResolvidasEmpresa;
 
 typedef struct {

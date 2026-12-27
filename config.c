@@ -2,6 +2,7 @@
 
 #include <ctype.h>
 #include <math.h>
+#include <unistd.h>
 
 // Função auxiliar para verificar se uma empresa existe pelo nome
 static int empresa_existe(const Empresa empresas[], int num_empresas, const char *nome) {
@@ -218,7 +219,7 @@ int guardar_empresas(const char *ficheiro, const Empresa empresas[], int num_emp
 
     if (!em_escrita) {
         gravar_log(ficheiro_log, "Erro crítico: Falha ao escrever no ficheiro temporário.");
-        remove(ficheiro_tmp);
+        unlink(ficheiro_tmp);
         return 0;
     }
 
@@ -226,7 +227,7 @@ int guardar_empresas(const char *ficheiro, const Empresa empresas[], int num_emp
         char erro[350];
         snprintf(erro, sizeof(erro), "Erro crítico: Falha ao substituir '%s' pelo temporário.", ficheiro);        
         gravar_log(ficheiro_log, erro);
-        remove(ficheiro_tmp);
+        unlink(ficheiro_tmp);
         return 0;
     }
 
