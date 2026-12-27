@@ -3,9 +3,11 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -16,8 +18,10 @@ static OrdensNaoResolvidasEmpresa ordens_empresa[MAX_EMPRESAS];
 static DescritorCorretora corretoras[MAX_CORRETORAS];
 
 static pthread_mutex_t mutex_corretoras = PTHREAD_MUTEX_INITIALIZER;
-static volatile sig_atomic_t em_execucao = 1;
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2, "em_execucao tem de usar atomics lock-free.");
+static _Atomic sig_atomic_t em_execucao = 1;
 static int socket_servidor = -1;
+static int proximo_id_ordem = 1;
 
 static void terminar_strings_mensagem(MensagemBolsaValores *mensagem) {
     mensagem->id_corretora[MAX_NOME - 1] = '\0';
@@ -31,7 +35,7 @@ static void terminar_strings_mensagem(MensagemBolsaValores *mensagem) {
 
 static void tratar_sinal_encerramento(int sinal) {
     (void) sinal;
-    em_execucao = 0;
+    atomic_store(&em_execucao, 0);
 }
 
 static void configurar_sinais(void) {
@@ -177,6 +181,15 @@ static void recolher_corretoras_terminadas(void) {
     }
 }
 
+static int tornar_nao_bloqueante(int fd) {
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0) {
+        return 0;
+    }
+
+    return fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
+}
+
 static int reservar_corretora(
     int fd_socket,
     const char *id_corretora
@@ -189,33 +202,168 @@ static int reservar_corretora(
         return -2;
     }
 
+    int indice_livre = -1;
     for (int i = 0; i < MAX_CORRETORAS; i++) {
         if (!corretoras[i].ativa && !corretoras[i].thread_criada) {
-            memset(&corretoras[i], 0, sizeof(corretoras[i]));
-            corretoras[i].fd_socket = -1;
-            corretoras[i].fd_pipe[0] = -1;
-            corretoras[i].fd_pipe[1] = -1;
-            copiar_texto(
-                corretoras[i].id_corretora,
-                sizeof(corretoras[i].id_corretora),
-                id_corretora
-            );
-            corretoras[i].fd_socket = fd_socket;
-            corretoras[i].ativa = 1;
-            pthread_mutex_unlock(&mutex_corretoras);
-            return i;
+            indice_livre = i;
+            break;
         }
     }
 
+    if (indice_livre < 0) {
+        pthread_mutex_unlock(&mutex_corretoras);
+        return -1;
+    }
+
+    int fd_pipe[2];
+    if (pipe(fd_pipe) < 0) {
+        pthread_mutex_unlock(&mutex_corretoras);
+        perror("Servidor: erro ao criar pipe da corretora");
+        return -1;
+    }
+
+    if (!tornar_nao_bloqueante(fd_pipe[0]) ||
+        !tornar_nao_bloqueante(fd_pipe[1])) {
+        int erro = errno;
+        close(fd_pipe[0]);
+        close(fd_pipe[1]);
+        pthread_mutex_unlock(&mutex_corretoras);
+        errno = erro;
+        perror("Servidor: erro ao configurar pipe da corretora");
+        return -1;
+    }
+
+    DescritorCorretora *corretora = &corretoras[indice_livre];
+    memset(corretora, 0, sizeof(*corretora));
+    copiar_texto(
+        corretora->id_corretora,
+        sizeof(corretora->id_corretora),
+        id_corretora
+    );
+    corretora->fd_socket = fd_socket;
+    corretora->fd_pipe[0] = fd_pipe[0];
+    corretora->fd_pipe[1] = fd_pipe[1];
+    corretora->ativa = 1;
+
     pthread_mutex_unlock(&mutex_corretoras);
-    return -1;
+    return indice_livre;
 }
 
 static void libertar_corretora(DescritorCorretora *corretora) {
+    int fd_pipe_ler;
+    int fd_socket;
+
     pthread_mutex_lock(&mutex_corretoras);
     corretora->ativa = 0;
+    if (corretora->fd_pipe[1] >= 0) {
+        close(corretora->fd_pipe[1]);
+        corretora->fd_pipe[1] = -1;
+    }
+    fd_pipe_ler = corretora->fd_pipe[0];
+    corretora->fd_pipe[0] = -1;
+    fd_socket = corretora->fd_socket;
     corretora->fd_socket = -1;
     pthread_mutex_unlock(&mutex_corretoras);
+
+    if (fd_pipe_ler >= 0) {
+        close(fd_pipe_ler);
+    }
+    if (fd_socket >= 0) {
+        shutdown(fd_socket, SHUT_RDWR);
+        close(fd_socket);
+    }
+}
+
+static int sinalizar_corretora_locked(DescritorCorretora *corretora) {
+    if (corretora->despertar_pendente) {
+        return 1;
+    }
+    if (corretora->fd_pipe[1] < 0) {
+        return 0;
+    }
+
+    const char byte = 1;
+    ssize_t resultado;
+    do {
+        resultado = write(corretora->fd_pipe[1], &byte, sizeof(byte));
+    } while (resultado < 0 && errno == EINTR);
+
+    if (resultado == (ssize_t) sizeof(byte) ||
+        (resultado < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))) {
+        corretora->despertar_pendente = 1;
+        return 1;
+    }
+
+    return 0;
+}
+
+void enfileirar_notificacao_corretora(
+    const char *id_corretora,
+    const NotificacaoOrdemCV *notif
+) {
+    if (id_corretora == NULL || notif == NULL) {
+        return;
+    }
+
+    char mensagem_log[192];
+    int deve_gravar_log = 0;
+    pthread_mutex_lock(&mutex_corretoras);
+    int indice = encontrar_corretora_por_id(id_corretora);
+    if (indice < 0 || !corretoras[indice].ativa) {
+        pthread_mutex_unlock(&mutex_corretoras);
+        return;
+    }
+
+    DescritorCorretora *corretora = &corretoras[indice];
+    if (corretora->num_notificacoes == MAX_NOTIFICACOES_CORRETORA) {
+        corretora->ativa = 0;
+        if (corretora->fd_socket >= 0) {
+            shutdown(corretora->fd_socket, SHUT_RDWR);
+        }
+        if (!sinalizar_corretora_locked(corretora)) {
+            snprintf(
+                mensagem_log,
+                sizeof(mensagem_log),
+                "Corretora '%.*s' inativada: fila cheia e falha ao despertar.",
+                MAX_NOME - 1,
+                id_corretora
+            );
+        } else {
+            snprintf(
+                mensagem_log,
+                sizeof(mensagem_log),
+                "Corretora '%.*s' inativada: fila de notificações cheia.",
+                MAX_NOME - 1,
+                id_corretora
+            );
+        }
+        deve_gravar_log = 1;
+    } else {
+        corretora->fila_notificacoes[corretora->notificacao_in] = *notif;
+        corretora->notificacao_in =
+            (corretora->notificacao_in + 1) % MAX_NOTIFICACOES_CORRETORA;
+        corretora->num_notificacoes++;
+
+        if (!sinalizar_corretora_locked(corretora)) {
+            corretora->ativa = 0;
+            if (corretora->fd_socket >= 0) {
+                shutdown(corretora->fd_socket, SHUT_RDWR);
+            }
+            snprintf(
+                mensagem_log,
+                sizeof(mensagem_log),
+                "Corretora '%.*s' inativada: falha ao sinalizar notificações.",
+                MAX_NOME - 1,
+                id_corretora
+            );
+            deve_gravar_log = 1;
+        }
+    }
+    pthread_mutex_unlock(&mutex_corretoras);
+
+    if (deve_gravar_log) {
+        gravar_log("eventos_servidor.txt", mensagem_log);
+    }
 }
 
 static int encontrar_empresa(const char *nome_empresa) {
@@ -228,21 +376,39 @@ static int encontrar_empresa(const char *nome_empresa) {
     return -1;
 }
 
-static int inserir_ordem_buffer(const OrdemCV *ordem) {
+static int inserir_ordem_buffer(
+    const OrdemCV *ordem,
+    OrdemCV *ordem_aceite
+) {
     pthread_mutex_lock(&buffer_ordens.mutex);
 
-    while (buffer_ordens.count == MAX_ORDENS_BUFFER && em_execucao) {
+    while (buffer_ordens.count == MAX_ORDENS_BUFFER &&
+           atomic_load(&em_execucao)) {
         pthread_cond_wait(&buffer_ordens.cond_nao_cheio, &buffer_ordens.mutex);
     }
 
-    if (!em_execucao) {
+    if (!atomic_load(&em_execucao)) {
         pthread_mutex_unlock(&buffer_ordens.mutex);
         return 0;
     }
 
-    buffer_ordens.buffer[buffer_ordens.in] = *ordem;
+    if (proximo_id_ordem <= 0) {
+        pthread_mutex_unlock(&buffer_ordens.mutex);
+        return -1;
+    }
+
+    OrdemCV ordem_com_id = *ordem;
+    ordem_com_id.id_ordem = proximo_id_ordem;
+    if (proximo_id_ordem == INT_MAX) {
+        proximo_id_ordem = 0;
+    } else {
+        proximo_id_ordem++;
+    }
+
+    buffer_ordens.buffer[buffer_ordens.in] = ordem_com_id;
     buffer_ordens.in = (buffer_ordens.in + 1) % MAX_ORDENS_BUFFER;
     buffer_ordens.count++;
+    *ordem_aceite = ordem_com_id;
     pthread_cond_signal(&buffer_ordens.cond_nao_vazio);
     pthread_mutex_unlock(&buffer_ordens.mutex);
     return 1;
@@ -284,15 +450,15 @@ static void guardar_ordem_pendente(const OrdemCV *ordem) {
 static void *tarefa_ordens_pendentes(void *argumento) {
     (void) argumento;
 
-    while (em_execucao) {
+    while (atomic_load(&em_execucao)) {
         OrdemCV ordem;
 
         pthread_mutex_lock(&buffer_ordens.mutex);
-        while (buffer_ordens.count == 0 && em_execucao) {
+        while (buffer_ordens.count == 0 && atomic_load(&em_execucao)) {
             pthread_cond_wait(&buffer_ordens.cond_nao_vazio, &buffer_ordens.mutex);
         }
 
-        if (!em_execucao) {
+        if (!atomic_load(&em_execucao)) {
             pthread_mutex_unlock(&buffer_ordens.mutex);
             break;
         }
@@ -358,7 +524,9 @@ static void processar_pedido(
                 sizeof(motivo)
             );
             pthread_rwlock_unlock(&mercado.lock);
-            gravar_log(log_servidor, motivo);
+            if (motivo[0] != '\0') {
+                gravar_log(log_servidor, motivo);
+            }
 
             if (!ordem_valida) {
                 resposta->tipo = MSG_RESPOSTA_ERRO;
@@ -367,19 +535,30 @@ static void processar_pedido(
                     sizeof(resposta->mensagem),
                     motivo[0] != '\0' ? motivo : "Ordem inválida."
                 );
-            } else if (!inserir_ordem_buffer(&pedido->dados.ordem)) {
-                resposta->tipo = MSG_RESPOSTA_ERRO;
-                copiar_texto(
-                    resposta->mensagem,
-                    sizeof(resposta->mensagem),
-                    "Servidor em processo de encerramento."
-                );
             } else {
-                copiar_texto(
-                    resposta->mensagem,
-                    sizeof(resposta->mensagem),
-                    "Ordem recebida e colocada em espera."
+                OrdemCV ordem_aceite;
+                int resultado_insercao = inserir_ordem_buffer(
+                    &pedido->dados.ordem,
+                    &ordem_aceite
                 );
+
+                if (resultado_insercao <= 0) {
+                    resposta->tipo = MSG_RESPOSTA_ERRO;
+                    copiar_texto(
+                        resposta->mensagem,
+                        sizeof(resposta->mensagem),
+                        resultado_insercao == 0
+                            ? "Servidor em processo de encerramento."
+                            : "Não há mais identificadores de ordem disponíveis."
+                    );
+                } else {
+                    resposta->dados.ordem = ordem_aceite;
+                    copiar_texto(
+                        resposta->mensagem,
+                        sizeof(resposta->mensagem),
+                        "Ordem recebida e colocada em espera."
+                    );
+                }
             }
             break;
         }
@@ -403,54 +582,152 @@ static void processar_pedido(
     }
 }
 
+static int drenar_notificacoes_corretora(
+    DescritorCorretora *corretora,
+    int fd_socket,
+    int fd_pipe,
+    const char *id_corretora
+) {
+    char bytes[64];
+    for (;;) {
+        ssize_t resultado = read(fd_pipe, bytes, sizeof(bytes));
+        if (resultado > 0) {
+            continue;
+        }
+        if (resultado < 0 && errno == EINTR) {
+            continue;
+        }
+        if (resultado < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+            perror("Servidor: erro ao drenar pipe de notificações");
+            return 0;
+        }
+        break;
+    }
+
+    pthread_mutex_lock(&mutex_corretoras);
+    corretora->despertar_pendente = 0;
+    pthread_mutex_unlock(&mutex_corretoras);
+
+    for (;;) {
+        NotificacaoOrdemCV notificacao;
+        pthread_mutex_lock(&mutex_corretoras);
+        if (corretora->num_notificacoes == 0) {
+            pthread_mutex_unlock(&mutex_corretoras);
+            return 1;
+        }
+
+        notificacao =
+            corretora->fila_notificacoes[corretora->notificacao_out];
+        corretora->notificacao_out =
+            (corretora->notificacao_out + 1) % MAX_NOTIFICACOES_CORRETORA;
+        corretora->num_notificacoes--;
+        pthread_mutex_unlock(&mutex_corretoras);
+
+        MensagemBolsaValores mensagem;
+        memset(&mensagem, 0, sizeof(mensagem));
+        mensagem.tipo = MSG_NOTIFICACAO_TRANSACAO;
+        copiar_texto(
+            mensagem.id_corretora,
+            sizeof(mensagem.id_corretora),
+            id_corretora
+        );
+        mensagem.dados.notificacao = notificacao;
+
+        if (!enviar_mensagem(fd_socket, &mensagem)) {
+            return 0;
+        }
+    }
+}
+
 static void *atender_corretora(void *argumento) {
     DescritorCorretora *corretora = argumento;
     MensagemBolsaValores pedido;
     char id_corretora[MAX_NOME];
+    int fd_socket;
+    int fd_pipe;
 
+    pthread_mutex_lock(&mutex_corretoras);
+    fd_socket = corretora->fd_socket;
+    fd_pipe = corretora->fd_pipe[0];
     copiar_texto(
         id_corretora,
         sizeof(id_corretora),
         corretora->id_corretora
     );
+    pthread_mutex_unlock(&mutex_corretoras);
 
-    while (em_execucao && corretora->ativa) {
-        if (!ler_todos(corretora->fd_socket, &pedido, sizeof(pedido))) {
+    struct pollfd descritores[2] = {
+        {.fd = fd_socket, .events = POLLIN, .revents = 0},
+        {.fd = fd_pipe, .events = POLLIN, .revents = 0}
+    };
+
+    while (atomic_load(&em_execucao)) {
+        pthread_mutex_lock(&mutex_corretoras);
+        int ativa = corretora->ativa;
+        pthread_mutex_unlock(&mutex_corretoras);
+        if (!ativa) {
             break;
         }
-        terminar_strings_mensagem(&pedido);
-        copiar_texto(
-            pedido.id_corretora,
-            sizeof(pedido.id_corretora),
-            id_corretora
-        );
-        if (pedido.tipo == MSG_EMITIR_ORDEM) {
+
+        int resultado_poll = poll(descritores, 2, 500);
+        if (resultado_poll < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            perror("Servidor: erro em poll da corretora");
+            break;
+        }
+        if (resultado_poll == 0) {
+            continue;
+        }
+
+        if (descritores[0].revents & POLLIN) {
+            if (!ler_todos(fd_socket, &pedido, sizeof(pedido))) {
+                break;
+            }
+            terminar_strings_mensagem(&pedido);
             copiar_texto(
-                pedido.dados.ordem.corretora,
-                sizeof(pedido.dados.ordem.corretora),
+                pedido.id_corretora,
+                sizeof(pedido.id_corretora),
                 id_corretora
             );
+            if (pedido.tipo == MSG_EMITIR_ORDEM) {
+                copiar_texto(
+                    pedido.dados.ordem.corretora,
+                    sizeof(pedido.dados.ordem.corretora),
+                    id_corretora
+                );
+            }
+
+            MensagemBolsaValores resposta;
+            processar_pedido(&pedido, &resposta, "eventos_servidor.txt");
+            if (!enviar_mensagem(fd_socket, &resposta)) {
+                break;
+            }
+
+            if (pedido.tipo == MSG_TERMINAR_SESSAO) {
+                break;
+            }
         }
 
-        MensagemBolsaValores resposta;
-        processar_pedido(&pedido, &resposta, "eventos_servidor.txt");
-
-        if (!enviar_mensagem(corretora->fd_socket, &resposta)) {
-            break;
+        if (descritores[1].revents & POLLIN) {
+            if (!drenar_notificacoes_corretora(
+                    corretora,
+                    fd_socket,
+                    fd_pipe,
+                    id_corretora
+                )) {
+                break;
+            }
         }
 
-        if (pedido.tipo == MSG_TERMINAR_SESSAO) {
+        if ((descritores[0].revents & (POLLERR | POLLHUP | POLLNVAL)) ||
+            (descritores[1].revents & (POLLERR | POLLHUP | POLLNVAL))) {
             break;
         }
     }
 
-    int fd_socket = corretora->fd_socket;
     libertar_corretora(corretora);
-
-    if (fd_socket >= 0) {
-        shutdown(fd_socket, SHUT_RDWR);
-        close(fd_socket);
-    }
 
     char mensagem_log[160];
     snprintf(
@@ -635,7 +912,7 @@ int main(int argc, char *argv[]) {
         mercado.num_empresas
     );
 
-    while (em_execucao) {
+    while (atomic_load(&em_execucao)) {
         recolher_corretoras_terminadas();
 
         struct pollfd descritor_poll = {
@@ -667,7 +944,7 @@ int main(int argc, char *argv[]) {
             if (errno == EINTR) {
                 continue;
             }
-            if (em_execucao) {
+            if (atomic_load(&em_execucao)) {
                 perror("Servidor: erro em accept");
             }
             break;
@@ -712,12 +989,10 @@ int main(int argc, char *argv[]) {
         if (resultado_registo == 0) {
             enviar_mensagem(fd_corretora, &resposta);
             close(fd_corretora);
-        } else if (resultado_registo < 0) {
-            close(fd_corretora);
         }
     }
 
-    em_execucao = 0;
+    atomic_store(&em_execucao, 0);
     pthread_mutex_lock(&buffer_ordens.mutex);
     pthread_cond_broadcast(&buffer_ordens.cond_nao_vazio);
     pthread_cond_broadcast(&buffer_ordens.cond_nao_cheio);

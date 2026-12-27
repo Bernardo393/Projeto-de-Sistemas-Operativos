@@ -16,6 +16,7 @@
 #define MAX_ORDENS_BUFFER 20    // Número máximo de ordens que podem estar no buffer
 #define MAX_ORDENS_NR 50        // Máximo de ordens não resolvidas por empresa
 #define MAX_HISTORICO 30        // Registo histórico de ordens/transaçoes 
+#define MAX_NOTIFICACOES_CORRETORA 128
 
 // Comunicação
 #define PORTA_BV 8080           // Porta para comunicação com o servidor da bolsa de valores
@@ -97,6 +98,11 @@ typedef struct {
     int fd_socket;      // Descritor do socket TCP da corretora
     int fd_pipe[2];     // Pipe interno (Matching -> Tarefa Dedicada)
     int ativa;          // 1 = ligada, 0 = slot livre
+    NotificacaoOrdemCV fila_notificacoes[MAX_NOTIFICACOES_CORRETORA];
+    int notificacao_in;
+    int notificacao_out;
+    int num_notificacoes;
+    int despertar_pendente;
     pthread_t thread;
     int thread_criada;
 } DescritorCorretora;
