@@ -70,6 +70,7 @@ static void configurar_sinais(void) {
 
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGHUP, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
 }
 
@@ -541,7 +542,7 @@ int main(int argc, char *argv[]) {
     // 1. Estabelecer ligação TCP e registar na Bolsa de Valores (Secção 3.2.3)
     int socket_bv = ligar_bolsa_valores(id_corretora, ip_bv, log_corretora);
     if (socket_bv < 0) {
-        fprintf(stderr, "Erro: não foi possível registar na BV. Inicie primeiro o servidor_bolsa.\n");
+        fprintf(stderr, "Erro: não foi possível concluir o registo na Bolsa de Valores.\n");
         pthread_mutex_destroy(&lista_carteiras.mutex);
         return EXIT_FAILURE;
     }

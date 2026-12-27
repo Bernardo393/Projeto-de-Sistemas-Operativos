@@ -16,7 +16,6 @@ static OrdensNaoResolvidasEmpresa ordens_empresa[MAX_EMPRESAS];
 static DescritorCorretora corretoras[MAX_CORRETORAS];
 
 static pthread_mutex_t mutex_corretoras = PTHREAD_MUTEX_INITIALIZER;
-static pthread_mutex_t mutex_ordens_empresa = PTHREAD_MUTEX_INITIALIZER;
 static volatile sig_atomic_t em_execucao = 1;
 static int socket_servidor = -1;
 
@@ -56,6 +55,7 @@ static void preparar_resposta(
 ) {
     memset(resposta, 0, sizeof(*resposta));
     resposta->tipo = MSG_RESPOSTA_OK;
+    resposta->id_pedido = pedido->id_pedido;
     copiar_texto(
         resposta->id_corretora,
         sizeof(resposta->id_corretora),
@@ -257,8 +257,6 @@ static void guardar_ordem_pendente(const OrdemCV *ordem) {
         return;
     }
 
-    pthread_mutex_lock(&mutex_ordens_empresa);
-
     OrdensNaoResolvidasEmpresa *pendentes = &ordens_empresa[indice];
     OrdemCV *destino;
     int *quantidade;
@@ -281,7 +279,6 @@ static void guardar_ordem_pendente(const OrdemCV *ordem) {
         );
     }
 
-    pthread_mutex_unlock(&mutex_ordens_empresa);
 }
 
 static void *tarefa_ordens_pendentes(void *argumento) {
@@ -350,21 +347,25 @@ static void processar_pedido(
             break;
 
         case MSG_EMITIR_ORDEM: {
+            char motivo[sizeof(resposta->mensagem)] = "";
+
             pthread_rwlock_rdlock(&mercado.lock);
             int ordem_valida = validar_ordem(
                 pedido->dados.ordem,
                 mercado.empresas,
                 mercado.num_empresas,
-                log_servidor
+                motivo,
+                sizeof(motivo)
             );
             pthread_rwlock_unlock(&mercado.lock);
+            gravar_log(log_servidor, motivo);
 
             if (!ordem_valida) {
                 resposta->tipo = MSG_RESPOSTA_ERRO;
                 copiar_texto(
                     resposta->mensagem,
                     sizeof(resposta->mensagem),
-                    "Ordem inválida."
+                    motivo[0] != '\0' ? motivo : "Ordem inválida."
                 );
             } else if (!inserir_ordem_buffer(&pedido->dados.ordem)) {
                 resposta->tipo = MSG_RESPOSTA_ERRO;
@@ -476,6 +477,21 @@ static int registar_corretora(
             resposta->mensagem,
             sizeof(resposta->mensagem),
             "Pedido de registo inválido."
+        );
+        return 0;
+    }
+
+    if (strcmp(registo->id_corretora, "BV") == 0) {
+        printf("Registo de corretora 'BV' rejeitado: identificador reservado.\n");
+        gravar_log(
+            "eventos_servidor.txt",
+            "Registo de corretora rejeitado: identificador 'BV' reservado."
+        );
+        resposta->tipo = MSG_RESPOSTA_ERRO;
+        copiar_texto(
+            resposta->mensagem,
+            sizeof(resposta->mensagem),
+            "O identificador 'BV' está reservado."
         );
         return 0;
     }
@@ -726,7 +742,6 @@ int main(int argc, char *argv[]) {
     pthread_cond_destroy(&buffer_ordens.cond_nao_cheio);
     pthread_cond_destroy(&buffer_ordens.cond_nao_vazio);
     pthread_mutex_destroy(&buffer_ordens.mutex);
-    pthread_mutex_destroy(&mutex_ordens_empresa);
     pthread_mutex_destroy(&mutex_corretoras);
     pthread_rwlock_destroy(&mercado.lock);
 

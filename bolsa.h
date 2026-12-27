@@ -36,6 +36,7 @@ typedef struct {
 
 typedef struct {
     char tipo;          // 'C' para compra, 'V' para venda
+    int id_ordem;       // Identificador atribuído pela BV após aceitar a ordem
     char corretora[MAX_NOME];
     char investidor[MAX_NOME];
     char nome_empresa[MAX_NOME];
@@ -44,6 +45,8 @@ typedef struct {
 } OrdemCV;
 
 typedef struct {
+    int id_ordem;
+    char tipo;          // 'C' para compra, 'V' para venda
     char corretora[MAX_NOME];
     char investidor[MAX_NOME];
     char nome_empresa[MAX_NOME];
@@ -172,6 +175,7 @@ typedef struct {
 // Bolsa de Valores <-> Corretora via socket TCP
 typedef struct {
     TipoMensagem tipo;
+    int id_pedido;      // Correlação entre pedido e resposta TCP
     char id_corretora[MAX_NOME];
     char mensagem[150];
     int num_elementos;
@@ -191,6 +195,6 @@ int verificar_solucao(const Empresa empresas[], int num_empresas, const char *fi
 int guardar_empresas(const char* ficheiro, const Empresa empresas[], int num_empresas, const char *ficheiro_log);
 
 // Funções para manipulação de ordens de compra e venda
-int validar_ordem(OrdemCV ordem, const Empresa empresas[], int num_empresas, const char *ficheiro_log);
+int validar_ordem(OrdemCV ordem, const Empresa empresas[], int num_empresas, char *motivo, size_t tam_motivo);
 
 #endif

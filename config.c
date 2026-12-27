@@ -236,21 +236,31 @@ int guardar_empresas(const char *ficheiro, const Empresa empresas[], int num_emp
     return 1;
 }
 
-int validar_ordem(OrdemCV ordem, const Empresa empresas[], int num_empresas, const char *ficheiro_log) {
-    char buffer_log[350];
+int validar_ordem(OrdemCV ordem, const Empresa empresas[], int num_empresas, char *motivo, size_t tam_motivo) {
+    ordem.corretora[MAX_NOME - 1] = '\0';
+    ordem.investidor[MAX_NOME - 1] = '\0';
+    ordem.nome_empresa[MAX_NOME - 1] = '\0';
 
     // Verifica se os campos obrigatórios estão preenchidos
     if (ordem.corretora[0] == '\0' || ordem.investidor[0] == '\0' || ordem.nome_empresa[0] == '\0') {
-        gravar_log(ficheiro_log, "Erro: Ordem inválida - campos obrigatórios não preenchidos.");
+        if (motivo != NULL && tam_motivo > 0) {
+            snprintf(motivo, tam_motivo, "Erro: Ordem inválida - campos obrigatórios não preenchidos.");
+        }
         return 0;
     }
     
     // Verifica se o tipo de ordem é válido ('C' ou 'V')
     if (ordem.tipo != 'C' && ordem.tipo != 'V') {
-        snprintf(buffer_log, sizeof(buffer_log), 
-                 "Ordem INVÁLIDA [%s/%s]: Tipo de operação '%c' desconhecido.", 
-                 ordem.corretora, ordem.investidor, ordem.tipo);
-        gravar_log(ficheiro_log, buffer_log);
+        if (motivo != NULL && tam_motivo > 0) {
+            snprintf(
+                motivo,
+                tam_motivo,
+                "Ordem INVÁLIDA [%s/%s]: Tipo de operação '%c' desconhecido.",
+                ordem.corretora,
+                ordem.investidor,
+                ordem.tipo
+            );
+        }
         return 0;
     }
     
@@ -258,29 +268,51 @@ int validar_ordem(OrdemCV ordem, const Empresa empresas[], int num_empresas, con
     if (ordem.quantidade <= 0 ||
         !isfinite(ordem.preco) ||
         ordem.preco <= 0.0f) {
-        snprintf(buffer_log, sizeof(buffer_log), 
-                 "Ordem INVÁLIDA [%s/%s | %s]: Valores incoerentes (Qtd: %d | Preço: %.2f).", 
-                 ordem.corretora, ordem.investidor, ordem.nome_empresa, ordem.quantidade, ordem.preco);
-        gravar_log(ficheiro_log, buffer_log);
+        if (motivo != NULL && tam_motivo > 0) {
+            snprintf(
+                motivo,
+                tam_motivo,
+                "Ordem INVÁLIDA [%s/%s | %s]: Valores incoerentes (Qtd: %d | Preço: %.2f).",
+                ordem.corretora,
+                ordem.investidor,
+                ordem.nome_empresa,
+                ordem.quantidade,
+                ordem.preco
+            );
+        }
         return 0;
     }
 
     
     if (!empresa_existe(empresas, num_empresas, ordem.nome_empresa)) {
-        snprintf(buffer_log, sizeof(buffer_log), 
-                "Ordem INVÁLIDA [%s/%s]: Empresa '%s' não encontrada.", 
-                ordem.corretora, ordem.investidor, ordem.nome_empresa);
-
-        gravar_log(ficheiro_log, buffer_log);
+        if (motivo != NULL && tam_motivo > 0) {
+            snprintf(
+                motivo,
+                tam_motivo,
+                "Ordem INVÁLIDA [%s/%s]: Empresa '%s' não encontrada.",
+                ordem.corretora,
+                ordem.investidor,
+                ordem.nome_empresa
+            );
+        }
         return 0;
     }
 
 
     // Se todas as verificações passaram, a ordem é válida
-    snprintf(buffer_log, sizeof(buffer_log), 
-             "Ordem VÁLIDA [%s/%s]: %c | Empresa: %s | Qtd: %d | Preço: %.2f", 
-             ordem.corretora, ordem.investidor, ordem.tipo, ordem.nome_empresa, ordem.quantidade, ordem.preco);
-    gravar_log(ficheiro_log, buffer_log);
+    if (motivo != NULL && tam_motivo > 0) {
+        snprintf(
+            motivo,
+            tam_motivo,
+            "Ordem VÁLIDA [%s/%s]: %c | Empresa: %s | Qtd: %d | Preço: %.2f",
+            ordem.corretora,
+            ordem.investidor,
+            ordem.tipo,
+            ordem.nome_empresa,
+            ordem.quantidade,
+            ordem.preco
+        );
+    }
 
     return 1;
 }

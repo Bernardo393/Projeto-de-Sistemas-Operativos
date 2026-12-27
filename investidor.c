@@ -99,13 +99,101 @@ static void configurar_sinais(void) {
 
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGHUP, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
 }
 
-static void limpar_buffer_stdin(void) {
-    int c;
-    while ((c = getchar()) != '\n' && c != EOF) {
+static int ler_linha(const char *mensagem, char *linha, size_t tamanho) {
+    if (mensagem != NULL) {
+        printf("%s", mensagem);
+        fflush(stdout);
     }
+
+    if (fgets(linha, (int) tamanho, stdin) == NULL) {
+        return -1;
+    }
+
+    size_t comprimento = strlen(linha);
+    if (comprimento > 0 && linha[comprimento - 1] == '\n') {
+        linha[--comprimento] = '\0';
+    } else if (!feof(stdin)) {
+        int c;
+        while ((c = getchar()) != '\n' && c != EOF) {
+        }
+        return 0;
+    }
+
+    if (comprimento > 0 && linha[comprimento - 1] == '\r') {
+        linha[--comprimento] = '\0';
+    }
+
+    return 1;
+}
+
+static int converter_inteiro(const char *texto, int *valor) {
+    char *fim;
+    errno = 0;
+    long convertido = strtol(texto, &fim, 10);
+
+    if (texto == fim || errno == ERANGE ||
+        convertido < INT_MIN || convertido > INT_MAX) {
+        return 0;
+    }
+
+    while (isspace((unsigned char) *fim)) {
+        fim++;
+    }
+    if (*fim != '\0') {
+        return 0;
+    }
+
+    *valor = (int) convertido;
+    return 1;
+}
+
+static int ler_inteiro(const char *mensagem, int *valor) {
+    char linha[128];
+    int resultado = ler_linha(mensagem, linha, sizeof(linha));
+
+    if (resultado != 1) {
+        return resultado;
+    }
+
+    return converter_inteiro(linha, valor);
+}
+
+static int ler_nome_empresa(char *destino, size_t tamanho) {
+    char linha[256];
+    int resultado = ler_linha("Nome da empresa: ", linha, sizeof(linha));
+
+    if (resultado != 1) {
+        return resultado;
+    }
+
+    char *inicio = linha;
+    while (isspace((unsigned char) *inicio)) {
+        inicio++;
+    }
+
+    char *fim = inicio + strlen(inicio);
+    while (fim > inicio && isspace((unsigned char) fim[-1])) {
+        fim--;
+    }
+
+    size_t comprimento = (size_t) (fim - inicio);
+    if (comprimento == 0 || comprimento >= tamanho) {
+        return 0;
+    }
+
+    for (size_t i = 0; i < comprimento; i++) {
+        if (isspace((unsigned char) inicio[i])) {
+            return 0;
+        }
+    }
+
+    memcpy(destino, inicio, comprimento);
+    destino[comprimento] = '\0';
+    return 1;
 }
 
 static void mostrar_menu(void) {
@@ -120,6 +208,7 @@ static void mostrar_menu(void) {
     printf("6. Terminar sessão\n");
     printf("========================================\n");
     printf("Escolha uma opção: ");
+    fflush(stdout);
 }
 
 static int inicializar_pedido_base(
@@ -231,16 +320,12 @@ static int enviar_pedido(
 }
 
 static int ler_quantidade_positiva(const char *mensagem, int *valor) {
-    printf("%s", mensagem);
-
-    int lidos = scanf("%d", valor);
-    if (lidos == EOF) {
+    int resultado = ler_inteiro(mensagem, valor);
+    if (resultado < 0) {
         return -1;
     }
 
-    limpar_buffer_stdin();
-
-    if (lidos != 1 || *valor <= 0) {
+    if (resultado == 0 || *valor <= 0) {
         printf("Quantidade inválida. Introduza um número inteiro positivo.\n");
         return 0;
     }
@@ -249,21 +334,35 @@ static int ler_quantidade_positiva(const char *mensagem, int *valor) {
 }
 
 static int ler_preco_positivo(const char *mensagem, float *valor) {
-    printf("%s", mensagem);
-
-    int lidos = scanf("%f", valor);
-    if (lidos == EOF) {
+    char linha[128];
+    int resultado = ler_linha(mensagem, linha, sizeof(linha));
+    if (resultado < 0) {
         return -1;
     }
-
-    limpar_buffer_stdin();
-
-    // isfinite() bloqueia valores especiais IEEE-754 como "nan" ou "inf"
-    if (lidos != 1 || !isfinite(*valor) || *valor <= 0.0f) {
+    if (resultado == 0) {
         printf("Preço inválido. Introduza um valor numérico positivo.\n");
         return 0;
     }
 
+    char *fim;
+    errno = 0;
+    float convertido = strtof(linha, &fim);
+    if (fim == linha) {
+        printf("Preço inválido. Introduza um valor numérico positivo.\n");
+        return 0;
+    }
+
+    while (isspace((unsigned char) *fim)) {
+        fim++;
+    }
+
+    if (*fim != '\0' || errno == ERANGE ||
+        !isfinite(convertido) || convertido <= 0.0f) {
+        printf("Preço inválido. Introduza um valor numérico positivo.\n");
+        return 0;
+    }
+
+    *valor = convertido;
     return 1;
 }
 
@@ -348,8 +447,11 @@ static void mostrar_ordens_e_transacoes(const RespostaCorretora *resposta) {
     } else {
         for (int i = 0; i < carteira->num_transacoes; i++) {
             const NotificacaoOrdemCV *tr = &carteira->transacoes_realizadas[i];
+            const char *tipo = tr->tipo == 'C' ? "COMPRA" :
+                               tr->tipo == 'V' ? "VENDA" : "DESCONHECIDO";
             printf(
-                "Empresa: %-15s | Qtd: %-6d | Preço definitivo: %.2f\n",
+                "[%s] Empresa: %-15s | Qtd: %-6d | Preço definitivo: %.2f\n",
+                tipo,
                 tr->nome_empresa,
                 tr->quantidade,
                 tr->preco_definitivo
@@ -445,15 +547,12 @@ int main(int argc, char *argv[]) {
     do {
         mostrar_menu();
 
-        int lidos = scanf("%d", &opcao);
-        if (lidos == EOF) {
+        int resultado_opcao = ler_inteiro(NULL, &opcao);
+        if (resultado_opcao < 0) {
             opcao = 6; // Trata Ctrl+D como saída ordeira
-        } else if (lidos != 1) {
+        } else if (resultado_opcao == 0) {
             printf("Opção inválida.\n");
-            limpar_buffer_stdin();
             continue;
-        } else {
-            limpar_buffer_stdin();
         }
 
         if (!inicializar_pedido_base(
@@ -483,16 +582,17 @@ int main(int argc, char *argv[]) {
                     continue;
                 }
 
-                printf("Nome da empresa: ");
-                int res_nome = scanf("%29s", pedido.ordem.nome_empresa);
-                if (res_nome == EOF) {
+                int res_nome = ler_nome_empresa(
+                    pedido.ordem.nome_empresa,
+                    sizeof(pedido.ordem.nome_empresa)
+                );
+                if (res_nome < 0) {
                     opcao = 6;
                     pedido.tipo = MSG_TERMINAR_SESSAO;
                     break;
                 }
-                limpar_buffer_stdin();
                 if (res_nome != 1) {
-                    printf("Nome da empresa inválido.\n");
+                    printf("Nome da empresa inválido ou demasiado comprido.\n");
                     continue;
                 }
 
