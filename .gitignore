@@ -13,3 +13,6 @@ eventos_*.txt
 # Ficheiro do enunciado e identificador do Windows
 Enunciado.pdf
 Enunciado.pdf:Zone.Identifier
+
+# Ignorar ficheiros de teste
+relatorio_auditoria_testes.md

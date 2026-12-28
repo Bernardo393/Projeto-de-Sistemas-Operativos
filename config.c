@@ -1,6 +1,7 @@
 #include "bolsa.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <math.h>
 #include <unistd.h>
 
@@ -60,15 +61,15 @@ int verificar_solucao(const Empresa empresas[], int num_empresas, const char *fi
             gravar_log(ficheiro_log, buffer_log);
             erros++;
         }
-            if (!isfinite(empresa->valor_nominal) ||
-                empresa->valor_nominal <= 0.0f) {
+        if (!isfinite(empresa->valor_nominal) ||
+            empresa->valor_nominal < 0.01f) {
             printf("Erro: A empresa '%s' tem valor nominal inválido (%.2f).\n", empresa->nome, empresa->valor_nominal);
             snprintf(buffer_log, sizeof(buffer_log), "Erro: A empresa '%s' tem valor nominal inválido (%.2f).", empresa->nome, empresa->valor_nominal);
             gravar_log(ficheiro_log, buffer_log);
             erros++;
         }
         if (!isfinite(empresa->ultima_cotacao) ||
-            empresa->ultima_cotacao <= 0.0f) {
+            empresa->ultima_cotacao < 0.01f) {
             printf("Erro: A empresa '%s' tem última cotação inválida (%.2f).\n", empresa->nome, empresa->ultima_cotacao);
             snprintf(buffer_log, sizeof(buffer_log), "Erro: A empresa '%s' tem última cotação inválida (%.2f).", empresa->nome, empresa->ultima_cotacao);
             gravar_log(ficheiro_log, buffer_log);
@@ -106,18 +107,108 @@ int carregar_empresas(const char* ficheiro, Empresa empresas[], int* num_empresa
     while (*num_empresas < MAX_EMPRESAS && fgets(linha, sizeof(linha), file)) {
         numero_linha++;
 
+        if (strchr(linha, '\n') == NULL && !feof(file)) {
+            int caractere;
+            while ((caractere = fgetc(file)) != '\n' && caractere != EOF) {
+            }
+
+            char erro[150];
+            snprintf(
+                erro,
+                sizeof(erro),
+                "Erro: linha demasiado longa (%d) no ficheiro de configuração.",
+                numero_linha
+            );
+            gravar_log(ficheiro_log, erro);
+            erro_configuracao = 1;
+            continue;
+        }
+
         if (linha_vazia(linha)) {
             continue;
         }
 
+        memset(&empresa_lida, 0, sizeof(empresa_lida));
+        char token_nome[sizeof(linha)] = "";
+        char token_acoes[sizeof(linha)];
+        char token_valor_nominal[sizeof(linha)];
+        char token_ultima_cotacao[sizeof(linha)];
         char extra;
 
-        if (sscanf(linha, "%29s %d %f %f %c",
-            empresa_lida.nome,
-            &empresa_lida.acoes_disponiveis,
-            &empresa_lida.valor_nominal,
-            &empresa_lida.ultima_cotacao,
-            &extra) == 4) {
+        int campos = sscanf(
+            linha,
+            "%255s %255s %255s %255s %c",
+            token_nome,
+            token_acoes,
+            token_valor_nominal,
+            token_ultima_cotacao,
+            &extra
+        );
+
+        if (campos > 0 && strlen(token_nome) >= MAX_NOME) {
+            char erro[150];
+            snprintf(
+                erro,
+                sizeof(erro),
+                "Erro: nome de empresa demasiado comprido na linha %d.",
+                numero_linha
+            );
+            gravar_log(ficheiro_log, erro);
+            erro_configuracao = 1;
+            continue;
+        }
+
+        if (campos == 4) {
+            memcpy(
+                empresa_lida.nome,
+                token_nome,
+                strlen(token_nome) + 1
+            );
+
+            char *fim;
+            errno = 0;
+            long acoes = strtol(token_acoes, &fim, 10);
+            int valores_validos =
+                fim != token_acoes &&
+                *fim == '\0' &&
+                errno != ERANGE &&
+                acoes >= 0 &&
+                acoes <= INT_MAX;
+
+            errno = 0;
+            float valor_nominal = strtof(token_valor_nominal, &fim);
+            valores_validos = valores_validos &&
+                fim != token_valor_nominal &&
+                *fim == '\0' &&
+                errno != ERANGE &&
+                isfinite(valor_nominal) &&
+                valor_nominal >= 0.01f;
+
+            errno = 0;
+            float ultima_cotacao = strtof(token_ultima_cotacao, &fim);
+            valores_validos = valores_validos &&
+                fim != token_ultima_cotacao &&
+                *fim == '\0' &&
+                errno != ERANGE &&
+                isfinite(ultima_cotacao) &&
+                ultima_cotacao >= 0.01f;
+
+            if (!valores_validos) {
+                char erro[150];
+                snprintf(
+                    erro,
+                    sizeof(erro),
+                    "Aviso: Formato ou valor numérico inválido na linha %d do ficheiro de configuração.",
+                    numero_linha
+                );
+                gravar_log(ficheiro_log, erro);
+                erro_configuracao = 1;
+                continue;
+            }
+
+            empresa_lida.acoes_disponiveis = (int) acoes;
+            empresa_lida.valor_nominal = valor_nominal;
+            empresa_lida.ultima_cotacao = ultima_cotacao;
 
             if (!nome_empresa_valido(empresa_lida.nome)) {
                 char erro[180];
@@ -153,7 +244,12 @@ int carregar_empresas(const char* ficheiro, Empresa empresas[], int* num_empresa
             (*num_empresas)++;
         } else {
             char erro[150];
-            snprintf(erro, sizeof(erro), "Aviso: Formato inválido na linha %d do ficheiro de configuração.", numero_linha);
+            snprintf(
+                erro,
+                sizeof(erro),
+                "Aviso: Formato inválido na linha %d do ficheiro de configuração.",
+                numero_linha
+            );
             gravar_log(ficheiro_log, erro);
             erro_configuracao = 1;
         }
@@ -268,7 +364,7 @@ int validar_ordem(OrdemCV ordem, const Empresa empresas[], int num_empresas, cha
     // Verifica se a quantidade e o preço são positivos
     if (ordem.quantidade <= 0 ||
         !isfinite(ordem.preco) ||
-        ordem.preco <= 0.0f) {
+        ordem.preco < 0.01f) {
         if (motivo != NULL && tam_motivo > 0) {
             snprintf(
                 motivo,

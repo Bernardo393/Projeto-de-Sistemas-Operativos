@@ -357,7 +357,7 @@ static int ler_preco_positivo(const char *mensagem, float *valor) {
     }
 
     if (*fim != '\0' || errno == ERANGE ||
-        !isfinite(convertido) || convertido <= 0.0f) {
+        !isfinite(convertido) || convertido < 0.01f) {
         printf("Preço inválido. Introduza um valor numérico positivo.\n");
         return 0;
     }
