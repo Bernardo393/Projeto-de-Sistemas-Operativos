@@ -9,6 +9,7 @@
 #include <signal.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 static char fifo_privado_global[MAX_PATH] = "";
@@ -226,6 +227,94 @@ static int inicializar_pedido_base(
            copiar_texto(pedido->fifo_resposta, sizeof(pedido->fifo_resposta), fifo_privado);
 }
 
+static int ler_todos_com_timeout(
+    int fd,
+    void *dados,
+    size_t tamanho,
+    int timeout_ms
+) {
+    if (timeout_ms < 0 || (dados == NULL && tamanho > 0)) {
+        errno = EINVAL;
+        return 0;
+    }
+    if (tamanho == 0) {
+        return 1;
+    }
+
+    struct timespec deadline;
+    if (clock_gettime(CLOCK_MONOTONIC, &deadline) != 0) {
+        return 0;
+    }
+    deadline.tv_sec += timeout_ms / 1000;
+    deadline.tv_nsec += (long) (timeout_ms % 1000) * 1000000L;
+    if (deadline.tv_nsec >= 1000000000L) {
+        deadline.tv_sec++;
+        deadline.tv_nsec -= 1000000000L;
+    }
+
+    char *destino = dados;
+    size_t total_lido = 0;
+    while (total_lido < tamanho) {
+        struct timespec agora;
+        if (clock_gettime(CLOCK_MONOTONIC, &agora) != 0) {
+            return 0;
+        }
+
+        long long restante_ns =
+            ((long long) deadline.tv_sec - (long long) agora.tv_sec) *
+                1000000000LL +
+            ((long long) deadline.tv_nsec - (long long) agora.tv_nsec);
+        if (restante_ns <= 0) {
+            errno = ETIMEDOUT;
+            return 0;
+        }
+
+        int restante_ms = (int) ((restante_ns + 999999LL) / 1000000LL);
+        struct pollfd pfd = {
+            .fd = fd,
+            .events = POLLIN
+        };
+        int pronto = poll(&pfd, 1, restante_ms);
+        if (pronto < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return 0;
+        }
+        if (pronto == 0) {
+            errno = ETIMEDOUT;
+            return 0;
+        }
+        if (pfd.revents & POLLNVAL) {
+            errno = EBADF;
+            return 0;
+        }
+        if ((pfd.revents & POLLERR) && !(pfd.revents & POLLIN)) {
+            errno = EIO;
+            return 0;
+        }
+        if (!(pfd.revents & (POLLIN | POLLHUP))) {
+            continue;
+        }
+
+        ssize_t resultado = read(fd, destino + total_lido, tamanho - total_lido);
+        if (resultado < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+                continue;
+            }
+            return 0;
+        }
+        if (resultado == 0) {
+            errno = ECONNRESET;
+            return 0;
+        }
+
+        total_lido += (size_t) resultado;
+    }
+
+    return 1;
+}
+
 static int enviar_pedido(
     const char *fifo_publico,
     const PedidoInvestidor *pedido,
@@ -281,37 +370,26 @@ static int enviar_pedido(
         return 1;
     }
 
-    struct pollfd pfd = {
-        .fd = fd_privado,
-        .events = POLLIN
-    };
-    int pronto;
-
-    do {
-        pronto = poll(&pfd, 1, 5000);
-    } while (pronto < 0 && errno == EINTR);
-
-    if (pronto == 0) {
-        fprintf(
-            stderr,
-            "Erro: tempo limite esgotado à espera da resposta da corretora.\n"
-        );
-        close(fd_privado);
-        return 0;
-    }
-
-    if (pronto < 0) {
-        perror("Erro ao aguardar resposta da corretora");
-        close(fd_privado);
-        return 0;
-    }
-
     memset(resposta, 0, sizeof(*resposta));
-    sucesso = ler_todos(fd_privado, resposta, sizeof(*resposta));
+    sucesso = ler_todos_com_timeout(
+        fd_privado,
+        resposta,
+        sizeof(*resposta),
+        5000
+    );
+    int erro_leitura = errno;
     close(fd_privado);
 
     if (!sucesso) {
-        fprintf(stderr, "Erro: falha ao receber resposta completa da corretora.\n");
+        if (erro_leitura == ETIMEDOUT) {
+            fprintf(
+                stderr,
+                "Erro: tempo limite esgotado à espera da resposta completa da corretora.\n"
+            );
+        } else {
+            errno = erro_leitura;
+            perror("Erro ao receber resposta da corretora");
+        }
         return 0;
     }
     terminar_strings_resposta(pedido->tipo, resposta);
@@ -340,7 +418,7 @@ static int ler_preco_positivo(const char *mensagem, float *valor) {
         return -1;
     }
     if (resultado == 0) {
-        printf("Preço inválido. Introduza um valor numérico positivo.\n");
+        printf("Preço inválido. Introduza um valor numérico igual ou superior a 0.01.\n");
         return 0;
     }
 
@@ -348,7 +426,7 @@ static int ler_preco_positivo(const char *mensagem, float *valor) {
     errno = 0;
     float convertido = strtof(linha, &fim);
     if (fim == linha) {
-        printf("Preço inválido. Introduza um valor numérico positivo.\n");
+        printf("Preço inválido. Introduza um valor numérico igual ou superior a 0.01.\n");
         return 0;
     }
 
@@ -358,7 +436,7 @@ static int ler_preco_positivo(const char *mensagem, float *valor) {
 
     if (*fim != '\0' || errno == ERANGE ||
         !isfinite(convertido) || convertido < 0.01f) {
-        printf("Preço inválido. Introduza um valor numérico positivo.\n");
+        printf("Preço inválido. Introduza um valor numérico igual ou superior a 0.01.\n");
         return 0;
     }
 
@@ -414,6 +492,11 @@ static void mostrar_carteira(const RespostaCorretora *resposta) {
     }
 }
 
+static const char *descricao_tipo_ordem(char tipo) {
+    return tipo == 'C' ? "COMPRA" :
+           tipo == 'V' ? "VENDA " : "DESCONHECIDO";
+}
+
 static void mostrar_ordens_e_transacoes(const RespostaCorretora *resposta) {
     const CarteiraInvestidor *carteira = &resposta->dados.carteira;
 
@@ -431,9 +514,10 @@ static void mostrar_ordens_e_transacoes(const RespostaCorretora *resposta) {
     } else {
         for (int i = 0; i < carteira->num_ordens_pendentes; i++) {
             const OrdemCV *ord = &carteira->ordens_pendentes[i];
+            const char *tipo = descricao_tipo_ordem(ord->tipo);
             printf(
                 "[%-6s] Ordem: #%d | Empresa: %-15s | Qtd: %-6d | Preço pretendido: %.2f\n",
-                (ord->tipo == 'C') ? "COMPRA" : "VENDA ",
+                tipo,
                 ord->id_ordem,
                 ord->nome_empresa,
                 ord->quantidade,
@@ -448,8 +532,7 @@ static void mostrar_ordens_e_transacoes(const RespostaCorretora *resposta) {
     } else {
         for (int i = 0; i < carteira->num_transacoes; i++) {
             const NotificacaoOrdemCV *tr = &carteira->transacoes_realizadas[i];
-            const char *tipo = tr->tipo == 'C' ? "COMPRA" :
-                               tr->tipo == 'V' ? "VENDA " : "DESCONHECIDO";
+            const char *tipo = descricao_tipo_ordem(tr->tipo);
             printf(
                 "[%-6s] Ordem: #%d | Empresa: %-15s | Qtd: %-6d | Preço definitivo: %.2f\n",
                 tipo,
