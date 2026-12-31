@@ -903,6 +903,50 @@ def _convergir(
     )
 
 
+def percentil(valores_ordenados: list[float], p: float) -> float:
+    if not valores_ordenados:
+        raise ValueError("A lista de valores não pode estar vazia.")
+    if not 0 <= p <= 100:
+        raise ValueError("O percentil deve estar entre 0 e 100.")
+    posicao = (len(valores_ordenados) - 1) * p / 100
+    inferior = int(posicao)
+    superior = min(inferior + 1, len(valores_ordenados) - 1)
+    fracao = posicao - inferior
+    return (
+        valores_ordenados[inferior]
+        + (valores_ordenados[superior] - valores_ordenados[inferior])
+        * fracao
+    )
+
+
+def resumo_latencias(amostras: list[float]) -> dict[str, float]:
+    if not amostras:
+        raise ValueError("É necessária pelo menos uma amostra de latência.")
+    ordenadas = sorted(amostras)
+    return {
+        "media": sum(ordenadas) / len(ordenadas),
+        "p50": percentil(ordenadas, 50),
+        "p95": percentil(ordenadas, 95),
+        "p99": percentil(ordenadas, 99),
+        "max": ordenadas[-1],
+    }
+
+
+def ler_vmhwm_kb(pid: int) -> int | None:
+    try:
+        linhas = Path(f"/proc/{pid}/status").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    for linha in linhas:
+        if linha.startswith("VmHWM:"):
+            campos = linha.split()
+            try:
+                return int(campos[1])
+            except (IndexError, ValueError):
+                return None
+    return None
+
+
 def _juntar_threads(
     threads: list[threading.Thread],
     timeout: float,
@@ -1532,6 +1576,15 @@ def teste_t6() -> None:
         carteiras_finais: list[dict[str, int]] = []
 
         def conservacao_final() -> bool:
+            sem_compras_pendentes = all(
+                not any(
+                    ordem["tipo"] == "C"
+                    for ordem in sessao.consultar_ordens()[1]
+                )
+                for sessao in sessoes
+            )
+            if not sem_compras_pendentes:
+                return False
             carteiras = [
                 sessao.consultar_carteira()[1] for sessao in sessoes
             ]
@@ -1544,17 +1597,10 @@ def teste_t6() -> None:
                 == 200
                 for empresa in empresas
             )
-            sem_compras_pendentes = all(
-                not any(
-                    ordem["tipo"] == "C"
-                    for ordem in sessao.consultar_ordens()[1]
-                )
-                for sessao in sessoes
-            )
-            if conservada and sem_compras_pendentes:
+            if conservada:
                 carteiras_finais.clear()
                 carteiras_finais.extend(carteiras)
-            return conservada and sem_compras_pendentes
+            return conservada
 
         _convergir(
             "lei de conservação para as cinco empresas",
@@ -1602,6 +1648,284 @@ def teste_t6() -> None:
     )
 
 
+def teste_t7() -> None:
+    empresas = [f"Emp{i:03d}" for i in range(1, 101)]
+    linhas = [f"{empresa} 500 10.00 10.00" for empresa in empresas]
+    ids_corretoras = [f"T7B{i}" for i in range(1, 6)]
+    sessoes: list[SessaoInvestidor] = []
+    latencias_cotacoes_ms: list[list[float]] = [[] for _ in range(50)]
+    latencias_ordens_ms: list[list[float]] = [[] for _ in range(50)]
+    consultas_por_idx = [0] * 50
+    ordens_por_idx = [0] * 50
+    instantes_inicio = [0.0] * 50
+    erros: list[str] = []
+
+    with AmbienteBolsa("t7", prefixos_fifo=ids_corretoras) as ambiente:
+        proc_srv = ambiente.iniciar_servidor(linhas_bvdata=linhas)
+        processos_corretoras = [
+            ambiente.iniciar_corretora(id_corretora)
+            for id_corretora in ids_corretoras
+        ]
+        for indice in range(50):
+            sessao = SessaoInvestidor(
+                ambiente,
+                f"T7B{indice // 10 + 1}",
+                f"inv{indice % 10:02d}",
+            )
+            sessao.iniciar()
+            sessoes.append(sessao)
+
+        barreira_f1 = threading.Barrier(50)
+        barreira_f2 = threading.Barrier(50)
+
+        def submeter_ordem(
+            indice: int,
+            tipo: str,
+            empresa: str,
+            quantidade: int,
+            preco: float,
+        ) -> None:
+            latencia, aceite, id_ordem, mensagem, _ = sessoes[indice].emitir_ordem(
+                tipo, empresa, quantidade, preco
+            )
+            latencias_ordens_ms[indice].append(latencia)
+            exigir(
+                aceite and id_ordem is not None,
+                f"Ordem {tipo} de {empresa} rejeitada para inv{indice}: "
+                f"{mensagem}",
+            )
+            ordens_por_idx[indice] += 1
+
+        def listar_100(indice: int) -> None:
+            latencia, cotacoes, texto = sessoes[indice].listar_cotacoes()
+            latencias_cotacoes_ms[indice].append(latencia)
+            consultas_por_idx[indice] += 1
+            exigir(
+                len(cotacoes) == 100,
+                f"inv{indice}: listar_cotacoes devolveu {len(cotacoes)} "
+                f"empresas, esperadas 100.\n{texto}",
+            )
+
+        def executar_carga(indice: int) -> None:
+            try:
+                barreira_f1.wait(timeout=10.0)
+                instantes_inicio[indice] = time.perf_counter()
+                sessao = sessoes[indice]
+                e1 = f"Emp{2 * indice + 1:03d}"
+                e2 = f"Emp{2 * indice + 2:03d}"
+
+                listar_100(indice)
+                submeter_ordem(indice, "C", e1, 20, 11.00)
+                submeter_ordem(indice, "C", e2, 20, 11.00)
+
+                def compras_primarias_liquidadas() -> bool:
+                    ativos = sessao.consultar_carteira()[1]
+                    return (
+                        ativos.get(e1, 0) >= 20
+                        and ativos.get(e2, 0) >= 20
+                    )
+
+                _convergir(
+                    f"compras primárias de inv{indice}",
+                    compras_primarias_liquidadas,
+                    timeout=15.0,
+                )
+                barreira_f2.wait(timeout=20.0)
+
+                vizinho = (indice + 10) % 50
+                v1 = f"Emp{2 * vizinho + 1:03d}"
+                v2 = f"Emp{2 * vizinho + 2:03d}"
+                submeter_ordem(indice, "V", e1, 3, 9.50)
+                submeter_ordem(indice, "V", e2, 3, 9.50)
+                listar_100(indice)
+                submeter_ordem(indice, "C", v1, 3, 10.50)
+                submeter_ordem(indice, "C", v2, 3, 10.50)
+                submeter_ordem(indice, "V", e1, 3, 9.50)
+                submeter_ordem(indice, "V", e2, 3, 9.50)
+                listar_100(indice)
+                submeter_ordem(indice, "C", v1, 3, 10.50)
+                submeter_ordem(indice, "C", v2, 3, 10.50)
+            except BaseException as erro:
+                erros.append(f"inv{indice}: {erro}")
+
+        threads = [
+            threading.Thread(
+                target=executar_carga,
+                args=(indice,),
+                name=f"T7-investidor-{indice}",
+            )
+            for indice in range(50)
+        ]
+        for thread in threads:
+            thread.start()
+        _juntar_threads(threads, timeout=60.0, descricao="carga concorrente T7")
+        exigir(not erros, f"Falhas nas threads de T7: {erros}")
+        inicio_benchmark = min(instantes_inicio)
+        exigir(inicio_benchmark > 0, "A barreira F1 não registou o início.")
+        duracao_submissao = time.perf_counter() - inicio_benchmark
+        exigir(
+            all(valor == 10 for valor in ordens_por_idx)
+            and sum(ordens_por_idx) == 500,
+            f"Esperadas 500 ordens aceites, obtidas {ordens_por_idx!r}.",
+        )
+        exigir(
+            all(valor == 3 for valor in consultas_por_idx)
+            and sum(consultas_por_idx) == 150,
+            f"Esperadas 150 consultas válidas, obtidas {consultas_por_idx!r}.",
+        )
+
+        carteiras_finais: list[dict[str, int]] = []
+
+        def convergencia_t7() -> bool:
+            for sessao in sessoes:
+                pendentes = sessao.consultar_ordens()[1]
+                if any(ordem["tipo"] == "C" for ordem in pendentes):
+                    return False
+            carteiras = [
+                sessao.consultar_carteira()[1] for sessao in sessoes
+            ]
+            cotacoes = sessoes[0].listar_cotacoes()[1]
+            if len(cotacoes) != 100 or not all(
+                empresa in cotacoes for empresa in empresas
+            ):
+                return False
+            conservada = all(
+                int(cotacoes[empresa]["disponiveis"])
+                + sum(carteira.get(empresa, 0) for carteira in carteiras)
+                == 500
+                for empresa in empresas
+            )
+            if conservada:
+                carteiras_finais.clear()
+                carteiras_finais.extend(carteiras)
+            return conservada
+
+        _convergir(
+            "matching e conservação das 100 empresas em T7",
+            convergencia_t7,
+            timeout=20.0,
+        )
+        duracao_total = time.perf_counter() - inicio_benchmark
+
+        vmhwm_servidor = ler_vmhwm_kb(proc_srv.proc.pid)
+        vmhwm_corretoras = [
+            ler_vmhwm_kb(processo.proc.pid)
+            for processo in processos_corretoras
+        ]
+        vmhwm_t7b1 = vmhwm_corretoras[0]
+        vmhwm_max_corretoras = max(
+            (valor for valor in vmhwm_corretoras if valor is not None),
+            default=None,
+        )
+
+        for sessao in sessoes:
+            sessao.terminar()
+        for id_corretora in ids_corretoras:
+            ambiente.parar_corretora(id_corretora)
+        ambiente.parar_servidor_e_aguardar()
+
+        log_servidor = _texto_log(ambiente, "eventos_servidor.txt")
+        exigir(
+            "inativada" not in log_servidor.casefold(),
+            f"Uma corretora foi inativada durante T7.\n{log_servidor}",
+        )
+        linhas_negocios = [
+            linha for linha in log_servidor.splitlines()
+            if "Negócio:" in linha
+        ]
+        total_negocios = len(linhas_negocios)
+        negocios_secundarios = sum(
+            "vendedor=T7B" in linha for linha in linhas_negocios
+        )
+        exigir(
+            negocios_secundarios > 0,
+            "Não foram encontrados negócios secundários entre corretoras T7.",
+        )
+
+        bvdata_tmp = ambiente._exigir_tmpdir() / "bvdata.txt"
+        linhas_persistidas = [
+            linha.split()
+            for linha in bvdata_tmp.read_text(encoding="utf-8").splitlines()
+            if linha.strip()
+        ]
+        exigir(
+            len(linhas_persistidas) == 100,
+            f"Esperadas 100 linhas persistidas, obtidas {len(linhas_persistidas)}.",
+        )
+        disponiveis_ficheiro = {
+            campos[0]: int(campos[1]) for campos in linhas_persistidas
+        }
+        exigir(
+            all(
+                disponiveis_ficheiro.get(empresa, -1)
+                + sum(carteira.get(empresa, 0) for carteira in carteiras_finais)
+                == 500
+                for empresa in empresas
+            ),
+            "A lei de conservação falhou na persistência final de T7.",
+        )
+
+    latencias_cotacoes = [
+        latencia
+        for amostras in latencias_cotacoes_ms
+        for latencia in amostras
+    ]
+    latencias_ordens = [
+        latencia
+        for amostras in latencias_ordens_ms
+        for latencia in amostras
+    ]
+    exigir(
+        len(latencias_cotacoes) == 150 and len(latencias_ordens) == 500,
+        "Número de amostras de latência inesperado: "
+        f"consultas={len(latencias_cotacoes)}, ordens={len(latencias_ordens)}.",
+    )
+    resumo_cotacoes = resumo_latencias(latencias_cotacoes)
+    resumo_ordens = resumo_latencias(latencias_ordens)
+
+    def memoria_formatada(valor: int | None) -> str:
+        if valor is None:
+            return "N/D"
+        return f"{valor} KB ({valor / 1024:.2f} MB)"
+
+    print("\n### Métricas experimentais — Cenário T7 (100 empresas)")
+    print("| Métrica | Resultado |")
+    print("|---|---:|")
+    print(f"| Duração de submissão | {duracao_submissao:.3f} s |")
+    print(f"| Duração total até convergência | {duracao_total:.3f} s |")
+    print("| Total de consultas de cotações | 150 |")
+    print("| Total de ordens aceites | 500 |")
+    print(f"| Total de negócios liquidados | {total_negocios} |")
+    print(f"| Negócios secundários inter-corretora | {negocios_secundarios} |")
+    print(f"| Throughput de ordens (total) | {500 / duracao_total:.2f} ordens/s |")
+    print(f"| Throughput de consultas (total) | {150 / duracao_total:.2f} consultas/s |")
+    print(
+        f"| Throughput de negócios (total) | "
+        f"{total_negocios / duracao_total:.2f} negócios/s |"
+    )
+    print(f"| VmHWM do servidor | {memoria_formatada(vmhwm_servidor)} |")
+    print(f"| VmHWM da corretora T7B1 | {memoria_formatada(vmhwm_t7b1)} |")
+    print(
+        f"| VmHWM máximo das 5 corretoras | "
+        f"{memoria_formatada(vmhwm_max_corretoras)} |"
+    )
+    print("\n| Operação | média (ms) | p50 (ms) | p95 (ms) | p99 (ms) | máx (ms) |")
+    print("|---|---:|---:|---:|---:|---:|")
+    for nome, resumo in (
+        ("MSG_LISTAR_COTACOES (100 empresas)", resumo_cotacoes),
+        ("MSG_EMITIR_ORDEM", resumo_ordens),
+    ):
+        print(
+            f"| {nome} | {resumo['media']:.2f} | {resumo['p50']:.2f} | "
+            f"{resumo['p95']:.2f} | {resumo['p99']:.2f} | "
+            f"{resumo['max']:.2f} |"
+        )
+    print(
+        "T7: 100 empresas, 5 corretoras e 50 investidores concorrentes; "
+        "500 ordens, consultas, matching, memória e conservação verificados."
+    )
+
+
 TESTES: dict[str, Callable[[], None]] = {
     "T1": teste_t1,
     "T2": teste_t2,
@@ -1609,6 +1933,7 @@ TESTES: dict[str, Callable[[], None]] = {
     "T4": teste_t4,
     "T5": teste_t5,
     "T6": teste_t6,
+    "T7": teste_t7,
 }
 
 
