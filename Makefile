@@ -11,7 +11,7 @@ TARGET_INVESTIDOR = investidor
 
 OBJ_COMUNICACAO = comunicacao.o
 
-.PHONY: all clean clean-logs tsan asan
+.PHONY: all clean clean-logs tsan asan test
 
 all: $(TARGET_SERVIDOR) $(TARGET_CORRETORA) $(TARGET_INVESTIDOR)
 
@@ -44,3 +44,6 @@ tsan:
 asan:
 	$(MAKE) clean
 	$(MAKE) CFLAGS="$(SANITIZER_BASE_CFLAGS) -fsanitize=address,undefined" all
+
+test: all
+	python3 testes.py
