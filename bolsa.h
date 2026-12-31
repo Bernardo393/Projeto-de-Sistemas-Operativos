@@ -6,6 +6,7 @@
 #include <string.h>
 #include <pthread.h>
 #include <limits.h>
+#include <stdint.h>
 // Limites do sistema
 #define MAX_EMPRESAS 256
 #define MAX_CORRETORAS 5
@@ -45,6 +46,11 @@ typedef struct {
 } OrdemCV;
 
 typedef struct {
+    OrdemCV ordem;
+    uint64_t id_sessao;
+} OrdemServidor;
+
+typedef struct {
     int id_ordem;
     char tipo;          // 'C' para compra, 'V' para venda
     char corretora[MAX_NOME];
@@ -73,7 +79,7 @@ typedef struct {
 * inserem ordens e a tarefa de matching consome-as.
 */
 typedef struct {
-    OrdemCV buffer[MAX_ORDENS_BUFFER];
+    OrdemServidor buffer[MAX_ORDENS_BUFFER];
     int in; 
     int out;    
     int count;                          // Número de ordens no buffer
@@ -86,17 +92,21 @@ typedef struct {
 typedef struct {
     char nome_empresa[MAX_NOME];
 
-    OrdemCV *compras;
+    OrdemServidor *compras;
     int num_compras;
     int cap_compras;
     
-    OrdemCV *vendas;
+    OrdemServidor *vendas;
     int num_vendas;
     int cap_vendas;
 } OrdensNaoResolvidasEmpresa;
 
 typedef struct {
     char id_corretora[MAX_NOME];
+    /* mutex_corretoras protege id_sessao, fila_notificacoes,
+     * notificacao_in, notificacao_out, num_notificacoes and despertar_pendente.
+     */
+    uint64_t id_sessao;
     int fd_socket;      // Descritor do socket TCP da corretora
     int fd_pipe[2];     // Pipe interno (Matching -> Tarefa Dedicada)
     int ativa;          // 1 = ligada, 0 = slot livre
