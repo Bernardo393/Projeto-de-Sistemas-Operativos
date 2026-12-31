@@ -13,6 +13,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -143,6 +144,7 @@ class AmbienteBolsa:
         self.fifos_baseline: set[Path] = set()
         self._contador = 0
         self._fechado = False
+        self._lock = threading.Lock()
 
     def __enter__(self) -> "AmbienteBolsa":
         self.tmpdir = Path(
@@ -183,42 +185,48 @@ class AmbienteBolsa:
         stderr_path: Path | None = None,
         handles: tuple[object, ...] = (),
     ) -> Processo:
-        self._contador += 1
-        chave = f"{nome}_{self._contador}"
-        registo = Processo(chave, proc, stdout_path, stderr_path, handles)
-        self.processos[chave] = registo
-        return registo
+        with self._lock:
+            if self._fechado:
+                raise RuntimeError("AmbienteBolsa já foi fechado.")
+            self._contador += 1
+            chave = f"{nome}_{self._contador}"
+            registo = Processo(chave, proc, stdout_path, stderr_path, handles)
+            self.processos[chave] = registo
+            return registo
 
     def _lancar_com_logs(self, nome: str, argumentos: list[str]) -> Processo:
-        tmpdir = self._exigir_tmpdir()
-        self._contador += 1
-        stdout_path = tmpdir / f"{nome}_{self._contador}.stdout"
-        stderr_path = tmpdir / f"{nome}_{self._contador}.stderr"
-        stdout_handle = stdout_path.open("wb")
-        stderr_handle = stderr_path.open("wb")
-        try:
-            proc = subprocess.Popen(
-                argumentos,
-                cwd=tmpdir,
-                stdin=subprocess.DEVNULL,
-                stdout=stdout_handle,
-                stderr=stderr_handle,
-                bufsize=0,
+        with self._lock:
+            if self._fechado:
+                raise RuntimeError("AmbienteBolsa já foi fechado.")
+            tmpdir = self._exigir_tmpdir()
+            self._contador += 1
+            chave = f"{nome}_{self._contador}"
+            stdout_path = tmpdir / f"{nome}_{self._contador}.stdout"
+            stderr_path = tmpdir / f"{nome}_{self._contador}.stderr"
+            stdout_handle = stdout_path.open("wb")
+            stderr_handle = stderr_path.open("wb")
+            try:
+                proc = subprocess.Popen(
+                    argumentos,
+                    cwd=tmpdir,
+                    stdin=subprocess.DEVNULL,
+                    stdout=stdout_handle,
+                    stderr=stderr_handle,
+                    bufsize=0,
+                )
+            except BaseException:
+                stdout_handle.close()
+                stderr_handle.close()
+                raise
+            registo = Processo(
+                chave,
+                proc,
+                stdout_path,
+                stderr_path,
+                (stdout_handle, stderr_handle),
             )
-        except BaseException:
-            stdout_handle.close()
-            stderr_handle.close()
-            raise
-        chave = f"{nome}_{self._contador}"
-        registo = Processo(
-            chave,
-            proc,
-            stdout_path,
-            stderr_path,
-            (stdout_handle, stderr_handle),
-        )
-        self.processos[chave] = registo
-        return registo
+            self.processos[chave] = registo
+            return registo
 
     def iniciar_servidor(
         self,
@@ -251,7 +259,10 @@ class AmbienteBolsa:
 
         def servidor_pronto() -> bool:
             if registo.proc.poll() is not None:
-                return False
+                raise FalhaTeste(
+                    "O servidor terminou durante o arranque com "
+                    f"returncode={registo.proc.returncode}."
+                )
             try:
                 with socket.create_connection((HOST, PORTA), timeout=0.2):
                     pass
@@ -280,7 +291,10 @@ class AmbienteBolsa:
 
             def corretora_pronta() -> bool:
                 if registo.proc.poll() is not None:
-                    return False
+                    raise FalhaTeste(
+                        f"A corretora {id_corretora} terminou durante o "
+                        f"arranque com returncode={registo.proc.returncode}."
+                    )
                 conteudo = (
                     caminho_log.read_text(encoding="utf-8", errors="replace")
                     if caminho_log.exists()
@@ -323,19 +337,21 @@ class AmbienteBolsa:
         return int(status)
 
     def parar_servidor_e_aguardar(self) -> int:
-        servidores = [
-            item for item in self.processos.values()
-            if item.nome.startswith("servidor_")
-        ]
+        with self._lock:
+            servidores = [
+                item for item in self.processos.values()
+                if item.nome.startswith("servidor_")
+            ]
         if not servidores:
             raise RuntimeError("Não existe servidor neste cenário.")
         return self.parar_processo(servidores[0], confirmar_zero=True)
 
     def parar_corretora(self, id_corretora: str) -> int:
-        candidatos = [
-            item for item in self.processos.values()
-            if item.nome.startswith(f"corretora_{id_corretora}_")
-        ]
+        with self._lock:
+            candidatos = [
+                item for item in self.processos.values()
+                if item.nome.startswith(f"corretora_{id_corretora}_")
+            ]
         if not candidatos:
             raise RuntimeError(f"Corretora {id_corretora} não lançada.")
         ativos = [item for item in candidatos if item.proc.poll() is None]
@@ -363,7 +379,9 @@ class AmbienteBolsa:
 
     def _imprimir_diagnosticos(self) -> None:
         print(f"\n--- Diagnóstico do cenário {self.cenario.upper()} ---")
-        for processo in self.processos.values():
+        with self._lock:
+            processos = list(self.processos.values())
+        for processo in processos:
             print(
                 f"[{processo.nome}] pid={processo.proc.pid} "
                 f"status={processo.proc.poll()}"
@@ -385,10 +403,12 @@ class AmbienteBolsa:
                 )
 
     def limpar(self) -> None:
-        if self._fechado:
-            return
-        self._fechado = True
-        for processo in reversed(list(self.processos.values())):
+        with self._lock:
+            if self._fechado:
+                return
+            self._fechado = True
+            processos = list(self.processos.values())
+        for processo in reversed(processos):
             proc = processo.proc
             if proc.poll() is None:
                 try:
@@ -606,6 +626,7 @@ class SessaoInvestidor:
         empresa: str,
         quantidade: int,
         preco: float,
+        barreira: threading.Barrier | None = None,
     ) -> tuple[float, bool, int | None, str, str]:
         tipo_normalizado = tipo.upper()
         if tipo_normalizado in ("C", "COMPRA"):
@@ -621,6 +642,8 @@ class SessaoInvestidor:
         texto += self.ler_ate(PROMPT_QUANTIDADE, timeout=6.0)
         self._escrever(f"{quantidade}\n")
         texto += self.ler_ate(PROMPT_PRECO, timeout=6.0)
+        if barreira is not None:
+            barreira.wait(timeout=5.0)
         inicio = time.perf_counter()
         self._escrever(f"{preco:.2f}\n")
         latencia, restante = self._medir_resposta(inicio)
@@ -880,6 +903,18 @@ def _convergir(
     )
 
 
+def _juntar_threads(
+    threads: list[threading.Thread],
+    timeout: float,
+    descricao: str,
+) -> None:
+    deadline = time.monotonic() + timeout
+    for thread in threads:
+        thread.join(max(0.0, deadline - time.monotonic()))
+    ativas = [thread.name for thread in threads if thread.is_alive()]
+    exigir(not ativas, f"Threads não terminaram em {descricao}: {ativas}")
+
+
 def teste_t2() -> None:
     linhas = [
         "Frisa 100 5.00 5.00",
@@ -1061,9 +1096,519 @@ def teste_t2() -> None:
     )
 
 
+def teste_t3() -> None:
+    with AmbienteBolsa("t3", prefixos_fifo=("T3C1",)) as ambiente:
+        ambiente.iniciar_servidor(linhas_bvdata=["Frisa 100 5.00 5.00"])
+        ambiente.iniciar_corretora("T3C1")
+
+        inicial = SessaoInvestidor(ambiente, "T3C1", "vendedor")
+        inicial.iniciar()
+        _, aceite, id_compra, mensagem, _ = inicial.emitir_ordem(
+            "C", "Frisa", 50, 5.50
+        )
+        exigir(aceite and id_compra is not None, f"Compra inicial: {mensagem}")
+        _convergir(
+            "compra inicial de vendedor",
+            lambda: inicial.consultar_carteira()[1] == {"Frisa": 50},
+        )
+        inicial.terminar()
+
+        sessoes = [
+            SessaoInvestidor(ambiente, "T3C1", "vendedor")
+            for _ in range(5)
+        ]
+        for sessao in sessoes:
+            sessao.iniciar()
+
+        barreira = threading.Barrier(5)
+        resultados: list[tuple[float, bool, int | None, str, str] | None] = [
+            None
+        ] * 5
+        erros: list[str] = []
+
+        def submeter(indice: int) -> None:
+            try:
+                resultados[indice] = sessoes[indice].emitir_ordem(
+                    "V", "Frisa", 20, 8.00, barreira=barreira
+                )
+            except BaseException as erro:
+                erros.append(f"{indice}: {erro}")
+
+        threads = [
+            threading.Thread(
+                target=submeter,
+                args=(indice,),
+                name=f"T3-venda-{indice}",
+            )
+            for indice in range(5)
+        ]
+        for thread in threads:
+            thread.start()
+        _juntar_threads(threads, timeout=10.0, descricao="submissão concorrente T3")
+        exigir(not erros, f"Exceções nas vendas concorrentes: {erros}")
+
+        concluido = [resultado for resultado in resultados if resultado is not None]
+        aceites = [resultado for resultado in concluido if resultado[1]]
+        rejeitados = [resultado for resultado in concluido if not resultado[1]]
+        exigir(
+            len(concluido) == 5
+            and len(aceites) == 2
+            and len(rejeitados) == 3
+            and all(
+                "Venda rejeitada" in resultado[3]
+                for resultado in rejeitados
+            ),
+            f"Resultados inesperados nas 5 vendas: {resultados!r}",
+        )
+
+        _, ativos, _ = sessoes[0].consultar_carteira()
+        _, pendentes, _, _ = sessoes[0].consultar_ordens()
+        vendas_20 = [
+            ordem for ordem in pendentes
+            if ordem["tipo"] == "V"
+            and ordem["empresa"] == "Frisa"
+            and ordem["qtd"] == 20
+        ]
+        exigir(
+            ativos == {"Frisa": 50} and len(vendas_20) == 2,
+            f"Saldo/ordens após concorrência inesperados: {ativos}, {vendas_20}",
+        )
+
+        _, aceite_11, _, msg_11, _ = sessoes[0].emitir_ordem(
+            "V", "Frisa", 11, 8.00
+        )
+        _, aceite_10, _, msg_10, _ = sessoes[0].emitir_ordem(
+            "V", "Frisa", 10, 8.00
+        )
+        exigir(
+            not aceite_11 and "Venda rejeitada" in msg_11,
+            f"A venda adicional de 11 ações devia ser rejeitada: {msg_11}",
+        )
+        exigir(aceite_10, f"A venda adicional de 10 ações devia ser aceite: {msg_10}")
+
+        for sessao in sessoes:
+            sessao.terminar()
+        ambiente.parar_corretora("T3C1")
+        ambiente.parar_servidor_e_aguardar()
+
+    print(
+        "T3: concorrência sem double-spending; 2 vendas de 20 aceites, "
+        "3 rejeitadas e saldo reservado corretamente."
+    )
+
+
+def teste_t4() -> None:
+    linhas = [
+        "Hmartins 0 5.00 2.10",
+        "Impor 100 5.00 5.00",
+    ]
+    with AmbienteBolsa("t4", prefixos_fifo=("T4C1",)) as ambiente:
+        ambiente.iniciar_servidor(linhas_bvdata=linhas)
+        ambiente.iniciar_corretora("T4C1")
+        inv_pend = SessaoInvestidor(ambiente, "T4C1", "inv_pend")
+        inv_hist = SessaoInvestidor(ambiente, "T4C1", "inv_hist")
+        inv_pend.iniciar()
+        inv_hist.iniciar()
+
+        for indice in range(30):
+            preco = 1.01 + indice / 100
+            _, aceite, _, mensagem, _ = inv_pend.emitir_ordem(
+                "C", "Hmartins", 1, preco
+            )
+            exigir(aceite, f"Compra pendente {indice + 1} rejeitada: {mensagem}")
+        _, aceite, _, mensagem, _ = inv_pend.emitir_ordem(
+            "C", "Hmartins", 1, 1.31
+        )
+        exigir(
+            not aceite and "Limite de ordens pendentes atingido" in mensagem,
+            f"A 31.ª ordem não foi rejeitada pelo limite: {mensagem}",
+        )
+        _, pendentes, _, _ = inv_pend.consultar_ordens()
+        exigir(
+            len(pendentes) == 30,
+            f"Esperadas 30 ordens pendentes, obtidas {len(pendentes)}.",
+        )
+
+        ids_submetidos: list[int] = []
+        for lote, quantidade in enumerate((20, 15), start=1):
+            for _ in range(quantidade):
+                _, aceite, id_ordem, mensagem, _ = inv_hist.emitir_ordem(
+                    "C", "Impor", 1, 5.50
+                )
+                exigir(
+                    aceite and id_ordem is not None,
+                    f"Compra do lote {lote} rejeitada: {mensagem}",
+                )
+                ids_submetidos.append(id_ordem)
+            esperado_ativos = 20 if lote == 1 else 35
+
+            def lote_liquidado() -> bool:
+                _, ativos, _ = inv_hist.consultar_carteira()
+                _, ordens_pendentes, _, _ = inv_hist.consultar_ordens()
+                return (
+                    ativos.get("Impor", 0) == esperado_ativos
+                    and len(ordens_pendentes) == 0
+                )
+
+            _convergir(
+                f"liquidação do lote {lote} de compras de Impor",
+                lote_liquidado,
+            )
+
+        _, _, transacoes, _ = inv_hist.consultar_ordens()
+        ids_transacoes = [int(item["id_ordem"]) for item in transacoes]
+        exigir(
+            len(transacoes) == 30
+            and ids_transacoes == ids_submetidos[-30:],
+            "A janela de 30 transações não preservou as 30 mais recentes "
+            f"pela ordem de submissão: {ids_transacoes!r}",
+        )
+
+        inv_pend.terminar()
+        inv_hist.terminar()
+        ambiente.parar_corretora("T4C1")
+        ambiente.parar_servidor_e_aguardar()
+
+    print(
+        "T4: limite de 30 ordens pendentes e janela deslizante das 30 "
+        "transações mais recentes verificados."
+    )
+
+
+def teste_t5() -> None:
+    prefixo_cancelamento = (
+        "Cancelamento por desconexão: 10 ordens órfãs removidas "
+        "da corretora 'T5C1'."
+    )
+    with AmbienteBolsa(
+        "t5", prefixos_fifo=("T5C1", "T5C2")
+    ) as ambiente:
+        ambiente.iniciar_servidor(
+            linhas_bvdata=["Hmartins 5 10.00 10.00"]
+        )
+        corretora_antiga = ambiente.iniciar_corretora("T5C1")
+        corretora_t5c2 = ambiente.iniciar_corretora("T5C2")
+
+        vendedor_h = SessaoInvestidor(ambiente, "T5C2", "vendedor_h")
+        vendedor_h.iniciar()
+        _, aceite, _, mensagem, _ = vendedor_h.emitir_ordem(
+            "C", "Hmartins", 5, 10.00
+        )
+        exigir(aceite, f"Compra inicial de Hmartins: {mensagem}")
+        _convergir(
+            "esgotamento do mercado primário de Hmartins",
+            lambda: vendedor_h.consultar_carteira()[1] == {"Hmartins": 5},
+        )
+
+        comprador_old = SessaoInvestidor(
+            ambiente, "T5C1", "comprador_old"
+        )
+        comprador_old.iniciar()
+        for indice in range(10):
+            preco = 3.01 + indice / 100
+            _, aceite, _, mensagem, _ = comprador_old.emitir_ordem(
+                "C", "Hmartins", 1, preco
+            )
+            exigir(
+                aceite,
+                f"Ordem antiga {indice + 1} rejeitada: {mensagem}",
+            )
+
+        trecho_validas = "Ordem VÁLIDA [T5C1/comprador_old]"
+        _convergir(
+            "registo das 10 ordens antigas de T5C1",
+            lambda: _texto_log(ambiente, "eventos_servidor.txt").count(
+                trecho_validas
+            ) == 10,
+        )
+        corretora_antiga.proc.kill()
+        exigir(
+            corretora_antiga.proc.wait(timeout=3.0) == -signal.SIGKILL,
+            "T5C1 não terminou com SIGKILL.",
+        )
+
+        log_corretora = (
+            ambiente._exigir_tmpdir() / "eventos_corretora_T5C1.txt"
+        )
+        log_corretora.unlink(missing_ok=True)
+        deadline_retry = time.monotonic() + 2.0
+        corretora_nova: Processo | None = None
+        while corretora_nova is None:
+            try:
+                corretora_nova = ambiente.iniciar_corretora("T5C1")
+            except FalhaTeste as erro:
+                log_servidor = _texto_log(ambiente, "eventos_servidor.txt")
+                if "identificador duplicado" not in log_servidor:
+                    raise
+                restante = deadline_retry - time.monotonic()
+                if restante <= 0:
+                    raise TimeoutError(
+                        "T5C1 continuou duplicada após 2.0s."
+                    ) from erro
+                _convergir(
+                    "desconexão da corretora antiga antes da reconexão",
+                    lambda: prefixo_cancelamento
+                    in _texto_log(ambiente, "eventos_servidor.txt"),
+                    timeout=restante,
+                )
+                log_corretora.unlink(missing_ok=True)
+
+        comprador_old.terminar()
+        comprador_new = SessaoInvestidor(
+            ambiente, "T5C1", "comprador_new"
+        )
+        comprador_new.iniciar()
+        _, aceite, id_ord_nova, mensagem, _ = comprador_new.emitir_ordem(
+            "C", "Hmartins", 5, 2.00
+        )
+        exigir(
+            aceite and id_ord_nova is not None,
+            f"Nova ordem de compra rejeitada: {mensagem}",
+        )
+        _convergir(
+            "cancelamento das ordens órfãs de T5C1",
+            lambda: prefixo_cancelamento
+            in _texto_log(ambiente, "eventos_servidor.txt"),
+        )
+
+        _, aceite, id_venda, mensagem, _ = vendedor_h.emitir_ordem(
+            "V", "Hmartins", 5, 2.00
+        )
+        exigir(
+            aceite and id_venda is not None,
+            f"Venda final de Hmartins rejeitada: {mensagem}",
+        )
+
+        def negocio_novo_confirmado() -> bool:
+            _, ativos_comprador, _ = comprador_new.consultar_carteira()
+            _, _, trans_comprador, _ = comprador_new.consultar_ordens()
+            _, ativos_vendedor, _ = vendedor_h.consultar_carteira()
+            transacao = _linha_ordem(trans_comprador, id_ord_nova)
+            return (
+                ativos_comprador == {"Hmartins": 5}
+                and ativos_vendedor == {}
+                and transacao is not None
+                and transacao["qtd"] == 5
+                and abs(float(transacao["preco"]) - 2.00) < 0.001
+            )
+
+        _convergir(
+            "negócio da nova ordem após purga de órfãs",
+            negocio_novo_confirmado,
+        )
+
+        comprador_new.terminar()
+        vendedor_h.terminar()
+        exigir(
+            corretora_nova.proc.poll() is None
+            and corretora_t5c2.proc.poll() is None,
+            "T5C1 e T5C2 devem estar ativas antes do SIGINT ao servidor.",
+        )
+        ambiente.parar_servidor_e_aguardar()
+
+        deadline_saida = time.monotonic() + 5.0
+        for processo in (corretora_nova, corretora_t5c2):
+            status = ambiente.esperar_saida(
+                processo,
+                timeout=max(0.0, deadline_saida - time.monotonic()),
+            )
+            exigir(
+                status == 0,
+                f"{processo.nome} terminou com status {status} após EOF da BV.",
+            )
+        _convergir(
+            "remoção dos FIFOs públicos após EOF da BV",
+            lambda: all(
+                not Path(f"/tmp/fifo_corretora_T5C{i}").exists()
+                for i in (1, 2)
+            ),
+            timeout=max(0.0, deadline_saida - time.monotonic()),
+        )
+
+    print(
+        "T5: SIGKILL, purga de 10 ordens órfãs, isolamento de sessão e "
+        "encerramento das corretoras por EOF verificados."
+    )
+
+
+def teste_t6() -> None:
+    empresas = ["EmpA", "EmpB", "EmpC", "EmpD", "EmpE"]
+    linhas = [f"{empresa} 200 10.00 10.00" for empresa in empresas]
+    ids_corretoras = [f"T6C{i}" for i in range(1, 6)]
+    with AmbienteBolsa(
+        "t6", prefixos_fifo=ids_corretoras
+    ) as ambiente:
+        ambiente.iniciar_servidor(linhas_bvdata=linhas)
+        for id_corretora in ids_corretoras:
+            ambiente.iniciar_corretora(id_corretora)
+
+        sessoes: list[SessaoInvestidor] = []
+        for indice in range(20):
+            sessao = SessaoInvestidor(
+                ambiente,
+                f"T6C{indice // 4 + 1}",
+                f"inv{indice % 4}",
+            )
+            sessao.iniciar()
+            sessoes.append(sessao)
+
+        barreira = threading.Barrier(20)
+        ordens_aceites = [0] * 20
+        erros: list[str] = []
+
+        def executar_fluxo(indice: int) -> None:
+            sessao = sessoes[indice]
+            primeira = indice % 5
+            segunda = (indice + 1) % 5
+            try:
+                barreira.wait(timeout=5.0)
+                for empresa_idx in (primeira, segunda):
+                    _, aceite, id_ordem, mensagem, _ = sessao.emitir_ordem(
+                        "C", empresas[empresa_idx], 5, 11.00
+                    )
+                    exigir(
+                        aceite and id_ordem is not None,
+                        f"Compra inicial de {empresas[empresa_idx]}: {mensagem}",
+                    )
+
+                def carteira_inicial_pronta() -> bool:
+                    ativos = sessao.consultar_carteira()[1]
+                    return (
+                        ativos.get(empresas[primeira], 0) >= 5
+                        and ativos.get(empresas[segunda], 0) >= 5
+                    )
+
+                _convergir(
+                    f"carteira inicial de inv{indice}",
+                    carteira_inicial_pronta,
+                    timeout=8.0,
+                )
+
+                ordens: list[tuple[str, str, int, float]] = []
+                if indice % 2 == 0:
+                    ordens.extend(
+                        (
+                            ("V", empresas[primeira], 3, 9.50),
+                            ("C", empresas[(indice + 2) % 5], 3, 10.50),
+                        )
+                    )
+                else:
+                    ordens.extend(
+                        (
+                            ("C", empresas[(indice - 1) % 5], 3, 10.50),
+                            ("V", empresas[(indice + 1) % 5], 3, 9.50),
+                        )
+                    )
+                ordens.append(("C", empresas[(indice + 3) % 5], 2, 11.00))
+                for tipo, empresa, quantidade, preco in ordens:
+                    _, aceite, id_ordem, mensagem, _ = sessao.emitir_ordem(
+                        tipo, empresa, quantidade, preco
+                    )
+                    exigir(
+                        aceite and id_ordem is not None,
+                        f"Ordem {tipo} de {empresa} rejeitada: {mensagem}",
+                    )
+                ordens_aceites[indice] = 5
+            except BaseException as erro:
+                erros.append(f"inv{indice}: {erro}")
+
+        threads = [
+            threading.Thread(
+                target=executar_fluxo,
+                args=(indice,),
+                name=f"T6-investidor-{indice}",
+            )
+            for indice in range(20)
+        ]
+        for thread in threads:
+            thread.start()
+        _juntar_threads(threads, timeout=20.0, descricao="fluxos concorrentes T6")
+        exigir(not erros, f"Falhas nas threads de T6: {erros}")
+        exigir(
+            sum(ordens_aceites) == 100 and all(valor == 5 for valor in ordens_aceites),
+            f"Nem todas as 100 ordens foram aceites: {ordens_aceites!r}",
+        )
+
+        carteiras_finais: list[dict[str, int]] = []
+
+        def conservacao_final() -> bool:
+            carteiras = [
+                sessao.consultar_carteira()[1] for sessao in sessoes
+            ]
+            cotacoes = sessoes[0].listar_cotacoes()[1]
+            if not all(empresa in cotacoes for empresa in empresas):
+                return False
+            conservada = all(
+                int(cotacoes[empresa]["disponiveis"])
+                + sum(carteira.get(empresa, 0) for carteira in carteiras)
+                == 200
+                for empresa in empresas
+            )
+            sem_compras_pendentes = all(
+                not any(
+                    ordem["tipo"] == "C"
+                    for ordem in sessao.consultar_ordens()[1]
+                )
+                for sessao in sessoes
+            )
+            if conservada and sem_compras_pendentes:
+                carteiras_finais.clear()
+                carteiras_finais.extend(carteiras)
+            return conservada and sem_compras_pendentes
+
+        _convergir(
+            "lei de conservação para as cinco empresas",
+            conservacao_final,
+            timeout=10.0,
+        )
+
+        for sessao in sessoes:
+            sessao.terminar()
+        for id_corretora in ids_corretoras:
+            ambiente.parar_corretora(id_corretora)
+        ambiente.parar_servidor_e_aguardar()
+
+        log_servidor = _texto_log(ambiente, "eventos_servidor.txt")
+        exigir(
+            "inativada" not in log_servidor.casefold(),
+            f"Uma corretora foi inativada durante T6.\n{log_servidor}",
+        )
+        exigir(
+            "vendedor=T6C" in log_servidor,
+            "Não foram encontrados negócios secundários de corretoras T6.\n"
+            f"{log_servidor}",
+        )
+
+        bvdata_tmp = ambiente._exigir_tmpdir() / "bvdata.txt"
+        disponiveis_ficheiro: dict[str, int] = {}
+        for linha in bvdata_tmp.read_text(encoding="utf-8").splitlines():
+            campos = linha.split()
+            if campos:
+                disponiveis_ficheiro[campos[0]] = int(campos[1])
+        exigir(
+            all(
+                disponiveis_ficheiro.get(empresa, -1)
+                + sum(carteira.get(empresa, 0) for carteira in carteiras_finais)
+                == 200
+                for empresa in empresas
+            ),
+            "A lei de conservação falhou na persistência final: "
+            f"bvdata={disponiveis_ficheiro}, carteiras={carteiras_finais}",
+        )
+
+    print(
+        "T6: 20 investidores em 5 corretoras aceitaram 100 ordens; "
+        "negócios secundários e conservação das 5 empresas verificados."
+    )
+
+
 TESTES: dict[str, Callable[[], None]] = {
     "T1": teste_t1,
     "T2": teste_t2,
+    "T3": teste_t3,
+    "T4": teste_t4,
+    "T5": teste_t5,
+    "T6": teste_t6,
 }
 
 
